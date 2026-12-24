@@ -209,20 +209,29 @@ async function apiOnce(method, path, body) {
   }
 }
 
-// 提交一次修改. 成功或失败后都立即重新读取实际状态.
+// 提交一次修改, 然后等读到修改后的实际状态才返回.
+// 调用方在这之后才解除控件的锁定, 所以滑块不会先跳回旧值再跳到新值.
 async function submit(path, body, okText) {
   epoch++;
+  let result = null;
   try {
-    const data = await api('POST', path, body);
+    result = await api('POST', path, body);
     if (okText) toast(okText);
-    return data;
   } catch (e) {
     toast(e.message, true);
-    return null;
-  } finally {
-    epoch++;
-    refreshNow();
   }
+  try {
+    const data = await apiOnce('GET', '/api/status');
+    epoch++;                // 这之前发出的轮询结果作废
+    st = data;
+    lastOkAt = Date.now();
+    setOnline(true);
+    render();
+  } catch (e) {
+    epoch++;
+    refreshNow();           // 读不到就交给轮询, 由它负责显示离线
+  }
+  return result;
 }
 
 function setOnline(isOnline) {
@@ -1004,6 +1013,14 @@ function bindNet() {
 // ---- 页面切换和主题 --------------------------------------------------------
 
 const PAGES = ['home', 'mist', 'light', 'net'];
+// 切换标签不往浏览器历史里加记录: 否则每点一次标签就多一步"返回",
+// 手机上一个横向滑动手势就会被带回上一个标签页.
+document.querySelectorAll('#tabs a').forEach((a) => {
+  a.addEventListener('click', (e) => {
+    e.preventDefault();
+    location.replace('#' + a.dataset.page);
+  });
+});
 function showPage() {
   const name = PAGES.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home';
   PAGES.forEach((p) => { $('page-' + p).hidden = p !== name; });

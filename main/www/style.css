@@ -70,7 +70,8 @@
 }
 
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
+/* overscroll-behavior-x: 在滑块上横向拖动时, 不让浏览器当成"左右滑动返回上一页". */
+html { -webkit-text-size-adjust: 100%; overscroll-behavior-x: none; }
 body {
   margin: 0;
   background: var(--bg);
@@ -253,7 +254,7 @@ a { color: var(--accent); }
 .switch::before { content: ""; position: absolute; inset: -9px; }
 
 /* 表单 */
-.field { display: grid; gap: 6px; margin-top: 12px; }
+.field { display: grid; gap: 2px; margin-top: 10px; }
 .field:first-of-type { margin-top: 0; }
 .field-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 28px; }
 .field label, .field-head label { font-size: 13.5px; font-weight: 700; color: var(--muted); }
@@ -275,13 +276,15 @@ a { color: var(--accent); }
   -webkit-appearance: none; margin: 0; }
 
 /* 粗滑轨 + 白色圆钮 */
-.range { -webkit-appearance: none; appearance: none; width: 100%; height: 34px; margin: 0;
-  background: transparent; cursor: pointer; }
-.range::-webkit-slider-runnable-track { height: 24px; border-radius: 999px; background: var(--track); }
-.range::-moz-range-track { height: 24px; border-radius: 999px; background: var(--track); }
-.range::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; margin-top: 2px;
+/* touch-action: none: 手指落在滑块上时整个手势都归滑块, 浏览器不再拿去滚动页面或翻页,
+   否则拖动会一顿一顿. 高度 44px 是为了手指容易按住. */
+.range { -webkit-appearance: none; appearance: none; width: 100%; height: 44px; margin: 0;
+  background: transparent; cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent; }
+.range::-webkit-slider-runnable-track { height: 28px; border-radius: 999px; background: var(--track); }
+.range::-moz-range-track { height: 28px; border-radius: 999px; background: var(--track); }
+.range::-webkit-slider-thumb { -webkit-appearance: none; width: 26px; height: 26px; margin-top: 1px;
   border-radius: 50%; border: 0; background: var(--thumb); box-shadow: 0 1px 4px rgba(0, 0, 0, .45); }
-.range::-moz-range-thumb { width: 20px; height: 20px; border-radius: 50%; border: 0; background: var(--thumb);
+.range::-moz-range-thumb { width: 26px; height: 26px; border-radius: 50%; border: 0; background: var(--thumb);
   box-shadow: 0 1px 4px rgba(0, 0, 0, .45); }
 
 .pair-timer { display: grid; grid-template-columns: 1fr 110px; gap: 8px; align-items: center; }
