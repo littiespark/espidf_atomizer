@@ -353,7 +353,7 @@ static cJSON *channel_json(const control_status_t *st, int ch)
 {
     const control_channel_t *c = &st->ch[ch];
     cJSON *o = cJSON_CreateObject();
-    char name[8];
+    char name[16];      // 编译器按 int 的最大位数检查长度, 所以留足
     snprintf(name, sizeof(name), "P%d", ch + 1);
     cJSON_AddNumberToObject(o, "ch", ch);
     cJSON_AddStringToObject(o, "name", name);
@@ -414,7 +414,7 @@ static cJSON *led_json(bool alarm)
 {
     const led_config_t cfg = led_get();
     cJSON *o = cJSON_CreateObject();
-    char color[8];
+    char color[12];
     snprintf(color, sizeof(color), "#%06X", (unsigned)(cfg.color & 0xFFFFFF));
     cJSON_AddStringToObject(o, "mode", led_mode_name((led_mode_t)cfg.mode));
     cJSON_AddStringToObject(o, "color", color);
