@@ -1,0 +1,214 @@
+'use strict';
+// 网页调试用的假设备: 在电脑上提供 main/www 里的网页和一套模拟的 /api 接口,
+// 不需要连接硬件. 只用于检查页面布局和交互, 不代表固件的真实行为.
+//
+//   node tools/mock_server.js [端口, 默认 8080]
+//
+// 调试开关 (GET): /mock/water?ok=0|1   模拟缺水 / 恢复
+//                 /mock/offline?s=10   接下来 10 秒不应答 (模拟断线)
+//                 /mock/auth?on=1|0    模拟经路由器访问 (要管理口令 testkey123) / 从热点访问
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+const WWW = path.join(__dirname, '..', 'main', 'www');
+const PORT = Number(process.argv[2]) || 8080;
+const boot = Date.now();
+const GPIOS = [14, 13, 12, 11];
+const LIM = { freq_min_hz: 90000, freq_max_hz: 200000, duty_min_pct: 5, duty_max_pct: 50,
+  power_max_pct: 100, timer_max_min: 1440, burst_period_ms: 100 };
+const MODES = ['status', 'off', 'solid', 'breathe', 'rainbow', 'aurora', 'ocean', 'candle', 'sunset'];
+
+const ch = GPIOS.map(() => ({ on: false, freq: 108000, duty: 30, power: 100, timer: 0, deadline: 0, reason: 'none' }));
+const water = { ok: true, guard: true, trips: 0, last: null };
+const led = { mode: 'status', color: '#20A0FF', brightness: 24 };
+const wifi = { ssid: '', connected: false, try: { state: 'idle', ssid: '', reason: 0, message: '' }, scan: 'idle', scanAt: 0 };
+let saveUntil = 0;
+let offlineUntil = 0;
+let authRequired = false;
+const ADMIN_KEY = 'testkey123';
+
+const uptime = () => Math.floor((Date.now() - boot) / 1000);
+const blocked = () => water.guard && !water.ok;
+const actualFreq = (f) => Math.round(80e6 / Math.round(80e6 / f));
+
+function tick() {
+  ch.forEach((c) => {
+    if (c.on && blocked()) { c.on = false; c.reason = 'water'; water.trips++; water.last = uptime(); }
+    if (c.on && c.deadline && Date.now() >= c.deadline) { c.on = false; c.reason = 'timer'; }
+  });
+}
+setInterval(tick, 100);
+
+function turnOn(c) {
+  c.on = true;
+  c.reason = 'none';
+  c.deadline = c.timer ? Date.now() + c.timer * 60000 : 0;
+}
+
+function channelJson(c, i) {
+  return { ch: i, name: 'P' + (i + 1), gpio: GPIOS[i], on: c.on, output: c.on && c.power > 0,
+    state: !c.on ? (blocked() ? 'blocked' : 'off') : (c.power === 0 ? 'zero_power' : 'running'),
+    freq_hz: c.freq, freq_actual_hz: actualFreq(c.freq), duty_pct: c.duty, power_pct: c.power,
+    timer_min: c.timer, remaining_s: c.on && c.deadline ? Math.ceil((c.deadline - Date.now()) / 1000) : 0,
+    stop_reason: c.reason };
+}
+function waterJson() {
+  return { sensor: 'digital', level_ok: water.ok, protection: water.guard, blocked: blocked(),
+    can_start: !blocked(), trip_count: water.trips, last_trip_uptime_s: water.last };
+}
+function ledJson() {
+  return { mode: led.mode, color: led.color, brightness: led.brightness, brightness_max: 255, gpio: 48,
+    on: led.mode !== 'off' && led.brightness > 0, alarm: blocked(), modes: MODES };
+}
+function wifiJson() {
+  const sta = wifi.connected;
+  return { started: true, mode: sta ? 'AP+STA' : 'AP', sta_configured: !!wifi.ssid, sta_connected: sta,
+    sta_ssid: wifi.ssid, sta_ip: sta ? '192.168.1.57' : '', rssi: sta ? -58 : null, retry_in_s: 0,
+    ap_on: true, ap_ssid: 'Wuhuaqi-A1B2', ap_ip: '192.168.4.1', ap_clients: 1, ap_off_in_s: sta ? 90 : 0,
+    ap_domain: 'wuhuaqi.com', mdns_host: sta ? 'wuhuaqi.local' : '', connect: wifi.try };
+}
+function memJson() {
+  return { uptime_s: uptime(), heap_free: 231544, heap_min_free: 198320, psram_free: 8123456 };
+}
+
+function send(res, status, obj) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+const fail = (res, status, error, message) => send(res, status, { ok: false, error, message });
+const isInt = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+
+const post = {
+  '/api/channel'(b, res) {
+    if (!isInt(b.ch, 0, 3)) return fail(res, 400, 'bad_channel', 'ch 必填, 取值 0~3');
+    if ('on' in b && typeof b.on !== 'boolean') return fail(res, 400, 'bad_on', 'on 必须是 true 或 false');
+    if ('freq_hz' in b && !isInt(b.freq_hz, LIM.freq_min_hz, LIM.freq_max_hz)) return fail(res, 400, 'bad_freq', 'freq_hz 必须是 90000~200000 的整数');
+    if ('duty_pct' in b && !isInt(b.duty_pct, 5, 50)) return fail(res, 400, 'bad_duty', 'duty_pct 必须是 5~50 的整数');
+    if ('power_pct' in b && !isInt(b.power_pct, 0, 100)) return fail(res, 400, 'bad_power', 'power_pct 必须是 0~100 的整数');
+    if ('timer_min' in b && !isInt(b.timer_min, 0, 1440)) return fail(res, 400, 'bad_timer', 'timer_min 必须是 0~1440 的整数');
+    const c = ch[b.ch];
+    if (b.on === false) { c.on = false; c.reason = 'user'; }
+    if ('freq_hz' in b) c.freq = b.freq_hz;
+    if ('duty_pct' in b) c.duty = b.duty_pct;
+    if ('power_pct' in b) c.power = b.power_pct;
+    if ('timer_min' in b) { c.timer = b.timer_min; if (c.on) c.deadline = c.timer ? Date.now() + c.timer * 60000 : 0; }
+    if (Object.keys(b).some((k) => k !== 'ch' && k !== 'on')) saveUntil = Date.now() + 2000;
+    if (b.on === true) {
+      if (blocked()) return fail(res, 409, 'water_low', '缺水或探头开路, 缺水保护已禁止开启. 请加水后重试');
+      turnOn(c);
+    }
+    send(res, 200, { ok: true, channel: channelJson(c, b.ch) });
+  },
+  '/api/channels/all'(b, res) {
+    if (typeof b.on !== 'boolean') return fail(res, 400, 'bad_on', 'on 必填');
+    if (b.on && blocked()) return fail(res, 409, 'water_low', '缺水或探头开路, 缺水保护已禁止开启. 请加水后重试');
+    ch.forEach((c) => { if (b.on) turnOn(c); else { c.on = false; c.reason = 'user'; } });
+    send(res, 200, { ok: true });
+  },
+  '/api/water/protection'(b, res) {
+    if (typeof b.enabled !== 'boolean') return fail(res, 400, 'bad_enabled', 'enabled 必填');
+    if (!b.enabled && b.confirm !== true) return fail(res, 400, 'confirm_required', '关闭缺水保护必须同时带 "confirm":true');
+    water.guard = b.enabled;
+    send(res, 200, { ok: true });
+  },
+  '/api/led'(b, res) {
+    if ('mode' in b && !MODES.includes(b.mode)) return fail(res, 400, 'bad_mode', '没有这个灯光模式');
+    if ('color' in b && !/^#?[0-9a-fA-F]{6}$/.test(b.color)) return fail(res, 400, 'bad_color', 'color 必须是 #RRGGBB');
+    if ('brightness' in b && !isInt(b.brightness, 0, 255)) return fail(res, 400, 'bad_brightness', 'brightness 必须是 0~255 的整数');
+    if ('mode' in b) led.mode = b.mode;
+    if ('color' in b) led.color = '#' + b.color.replace('#', '').toUpperCase();
+    if ('brightness' in b) led.brightness = b.brightness;
+    send(res, 200, Object.assign(ledJson(), { ok: true, saved: true }));
+  },
+  '/api/auth/check'(b, res) { send(res, 200, { ok: true }); },
+  '/api/wifi/scan'(b, res) {
+    wifi.scan = 'scanning';
+    wifi.scanAt = Date.now();
+    send(res, 202, { ok: true });
+  },
+  '/api/wifi/connect'(b, res) {
+    if (typeof b.ssid !== 'string' || !b.ssid || Buffer.byteLength(b.ssid) > 32) return fail(res, 400, 'bad_credentials', '名称应为 1~32 字节');
+    wifi.try = { state: 'connecting', ssid: b.ssid, reason: 0, message: '' };
+    setTimeout(() => {
+      if (b.password === 'wrongpass') {
+        wifi.try = { state: 'failed', ssid: b.ssid, reason: 15, message: '密码错误' };
+      } else {
+        wifi.try = { state: 'success', ssid: b.ssid, reason: 0, message: '' };
+        wifi.ssid = b.ssid;
+        wifi.connected = true;
+      }
+    }, 3000);
+    send(res, 202, { ok: true });
+  },
+  '/api/wifi/clear'(b, res) {
+    if (b.confirm !== true) return fail(res, 400, 'confirm_required', '清除 WiFi 必须带 "confirm":true');
+    wifi.ssid = '';
+    wifi.connected = false;
+    wifi.try = { state: 'idle', ssid: '', reason: 0, message: '' };
+    send(res, 200, { ok: true });
+  },
+};
+
+const get = {
+  '/api/status': () => ({ ok: true, device: '雾化器', firmware: 'MOCK', channels: ch.map(channelJson), limits: LIM,
+    water: waterJson(), led: ledJson(), wifi: wifiJson(), sys: memJson(),
+    save: Date.now() < saveUntil ? 'pending' : 'saved', auth_required: authRequired }),
+  '/api/system': () => Object.assign(memJson(), { ok: true, chip: 'ESP32-S3', chip_revision: 2, cores: 2,
+    firmware: 'MOCK', idf: 'v6.0.2', flash_size: 16777216, psram_size: 8388608, app_size: 1153000,
+    app_partition_size: 6291456, reset_reason: '上电' }),
+  '/api/channels': () => ({ ok: true, channels: ch.map(channelJson), limits: LIM, save: 'saved' }),
+  '/api/water': () => Object.assign(waterJson(), { ok: true }),
+  '/api/led': () => Object.assign(ledJson(), { ok: true }),
+  '/api/wifi/status': () => Object.assign(wifiJson(), { ok: true }),
+  '/api/wifi/scan/results': () => {
+    if (wifi.scan === 'scanning' && Date.now() - wifi.scanAt > 2000) wifi.scan = 'done';
+    return { ok: true, state: wifi.scan, results: wifi.scan !== 'done' ? [] : [
+      { ssid: 'Lab-5G', rssi: -48, channel: 6, auth: 'WPA2', secure: true },
+      { ssid: '<img src=x onerror=alert(1)>', rssi: -63, channel: 1, auth: 'WPA2/WPA3', secure: true },
+      { ssid: '访客网络', rssi: -71, channel: 11, auth: '开放', secure: false },
+      { ssid: 'Far-Away', rssi: -84, channel: 3, auth: 'WPA2', secure: true }] };
+  },
+};
+
+const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8' };
+
+http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const p = url.pathname;
+  if (p === '/mock/water') { water.ok = url.searchParams.get('ok') !== '0'; return send(res, 200, waterJson()); }
+  if (p === '/mock/offline') { offlineUntil = Date.now() + 1000 * Number(url.searchParams.get('s') || 10); return send(res, 200, { ok: true }); }
+  if (p === '/mock/auth') { authRequired = url.searchParams.get('on') === '1'; return send(res, 200, { ok: true, authRequired }); }
+  if (p.startsWith('/api/') && Date.now() < offlineUntil) return req.socket.destroy();
+
+  if (req.method === 'GET' && get[p]) return send(res, 200, get[p]());
+  if (req.method === 'POST' && post[p]) {
+    if (req.headers['x-requested-with'] !== 'wuhuaqi') return fail(res, 403, 'bad_client', '缺少 X-Requested-With 请求头');
+    if (!String(req.headers['content-type']).startsWith('application/json')) return fail(res, 415, 'bad_type', '请求体必须是 application/json');
+    if (authRequired) {
+      const key = req.headers['x-admin-key'];
+      if (!key) return fail(res, 401, 'auth_required', '需要管理口令. 口令用串口命令 admin 查看');
+      if (key !== ADMIN_KEY) return fail(res, 401, 'bad_key', '管理口令不对');
+    }
+    let body = '';
+    req.on('data', (d) => { body += d; if (body.length > 512) req.destroy(); });
+    req.on('end', () => {
+      let obj;
+      try { obj = JSON.parse(body); } catch (e) { return fail(res, 400, 'bad_json', '请求体不是合法的 JSON 对象'); }
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return fail(res, 400, 'bad_json', '请求体不是合法的 JSON 对象');
+      tick();
+      post[p](obj, res);
+    });
+    return;
+  }
+  if (req.method === 'GET') {
+    const name = p === '/' ? 'index.html' : p.slice(1);
+    if (['index.html', 'style.css', 'app.js'].includes(name)) {
+      res.writeHead(200, { 'Content-Type': TYPES[path.extname(name)], 'Cache-Control': 'no-cache' });
+      return res.end(fs.readFileSync(path.join(WWW, name)));
+    }
+  }
+  fail(res, 404, 'not_found', '没有这个地址');
+}).listen(PORT, '127.0.0.1', () => console.log('模拟设备: http://127.0.0.1:' + PORT));

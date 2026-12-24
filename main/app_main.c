@@ -1,6 +1,7 @@
 #include "atomizer.h"
 #include "board.h"
 #include "commands.h"
+#include "control.h"
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
@@ -8,13 +9,16 @@
 #include "freertos/task.h"
 #include "led.h"
 #include "nvs_flash.h"
+#include "settings_store.h"
 #include "water.h"
+#include "web_server.h"
+#include "wifi_manager.h"
 
 static const char *TAG = "main";
 
 #define POLL_MS 20
 
-// BOOT 键: 有任意一路在工作就全关, 否则全开. 连续两次读到按下才算.
+// BOOT 键: 有任意一路开着就全关, 否则全开. 连续两次读到按下才算.
 static void button_poll(void)
 {
     static int pressed_count;
@@ -23,11 +27,13 @@ static void button_poll(void)
         return;
     }
     if (pressed_count < 2 && ++pressed_count == 2) {
-        if (atomizer_any_on()) {
-            atomizer_all_off();
+        if (control_any_on()) {
+            control_all_off();
             ESP_LOGI(TAG, "按键: 全部关闭");
-        } else if (commands_all_on() == ESP_OK) {
+        } else if (control_all_on() == ESP_OK) {
             ESP_LOGI(TAG, "按键: 全部打开");
+        } else {
+            ESP_LOGW(TAG, "按键: 缺水保护生效, 没有打开");
         }
     }
 }
@@ -46,24 +52,40 @@ void app_main(void)
         .pull_up_en = GPIO_PULLUP_ENABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&button_cfg));
-    ESP_ERROR_CHECK(commands_start());
 
-    esp_err_t nvs_err = nvs_flash_init();
-    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        nvs_err = nvs_flash_init();
-    }
+    // NVS 分区损坏或格式版本不符时不擦除: 里面有灯光, 雾化参数和 WiFi 配置.
+    // 此时本次上电用默认参数运行, 设置无法保存, 由用户决定是否执行 idf.py erase-flash.
+    const esp_err_t nvs_err = nvs_flash_init();
     if (nvs_err != ESP_OK) {
-        ESP_LOGW(TAG, "NVS 初始化失败, 灯光设置无法保存");
+        ESP_LOGE(TAG, "NVS 初始化失败 (%s): 使用默认参数, 设置无法保存, 不启动 WiFi",
+                 esp_err_to_name(nvs_err));
+    }
+
+    // 读回参数, 四路保持关闭. 控制任务从这里开始负责缺水保护, 之后的初始化失败都不影响它.
+    control_params_t params[BOARD_CH_COUNT];
+    settings_load(params);
+    ESP_ERROR_CHECK(control_init(params));
+    ESP_ERROR_CHECK(control_start());
+    if (nvs_err == ESP_OK && settings_start() != ESP_OK) {
+        ESP_LOGW(TAG, "保存任务启动失败, 雾化参数无法保存");
     }
 
     // 灯只作指示, 初始化失败不影响雾化.
     if (led_init() != ESP_OK) {
         ESP_LOGW(TAG, "三色灯初始化失败");
     }
+    ESP_ERROR_CHECK(commands_start());
+
+    // 网络是附加功能: 失败时串口和按键照常可用.
+    if (nvs_err == ESP_OK) {
+        if (wifi_mgr_start() != ESP_OK) {
+            ESP_LOGE(TAG, "WiFi 启动失败, 只能用串口和按键控制");
+        } else if (web_server_start() != ESP_OK) {
+            ESP_LOGE(TAG, "网页服务启动失败");
+        }
+    }
 
     while (true) {
-        water_poll(POLL_MS);
         button_poll();
         led_poll(POLL_MS);
         vTaskDelay(pdMS_TO_TICKS(POLL_MS));

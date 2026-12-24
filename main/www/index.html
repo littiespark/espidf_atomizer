@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>智能雾化控制系统</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="stale">
+
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-waves" viewBox="0 0 24 24"><path d="M3 7c2-2 4-2 6 0s4 2 6 0 4-2 6 0M3 12c2-2 4-2 6 0s4 2 6 0 4-2 6 0M3 17c2-2 4-2 6 0s4 2 6 0 4-2 6 0"/></symbol>
+  <symbol id="i-drop" viewBox="0 0 24 24"><path d="M12 3c3 4 5 6.6 5 9.5a5 5 0 0 1-10 0C7 9.6 9 7 12 3z"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M7 14l3-3 3 2 4-4"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6h-6v6H5a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-mist" viewBox="0 0 24 24"><path d="M12 3c3 4 5 6.6 5 9.5a5 5 0 0 1-10 0C7 9.6 9 7 12 3z"/><path d="M6 20h12M9 17h6"/></symbol>
+  <symbol id="i-light" viewBox="0 0 24 24"><path d="M9 17h6M10 20h4M8.5 14a6 6 0 1 1 7 0c-.6.5-1 1.2-1 2h-5c0-.8-.4-1.5-1-2z"/></symbol>
+  <symbol id="i-net" viewBox="0 0 24 24"><path d="M3 9a14 14 0 0 1 18 0M6 12.5a9.5 9.5 0 0 1 12 0M9 16a5 5 0 0 1 6 0"/><circle cx="12" cy="19" r="1"/></symbol>
+  <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" class="fill"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="6" y="11" width="12" height="9" rx="2"/><path d="M9 11V8a3 3 0 0 1 6 0v3"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v5M12 17.5v.5"/></symbol>
+</svg>
+
+<header class="top">
+  <div class="top-in">
+    <div class="brand">
+      <svg class="ico brand-ico"><use href="#i-waves"/></svg>
+      <div>
+        <div class="brand-name">智能雾化控制系统</div>
+        <div class="brand-sub" id="devSub">正在连接设备…</div>
+      </div>
+    </div>
+    <button class="icon-btn" id="themeBtn" type="button" title="主题: 跟随系统">
+      <svg class="ico"><use href="#i-theme"/></svg>
+    </button>
+  </div>
+  <nav class="tabs" id="tabs">
+    <a href="#home" data-page="home">运行总览</a>
+    <a href="#mist" data-page="mist">雾化控制</a>
+    <a href="#light" data-page="light">灯光设置</a>
+    <a href="#net" data-page="net">网络管理</a>
+  </nav>
+  <div class="statusbar" id="statusbar" hidden>
+    <span class="state" id="sbWater"><svg class="ico"><use href="#i-drop"/></svg><span>水位 —</span></span>
+    <span class="state" id="sbNet"><svg class="ico"><use href="#i-net"/></svg><span>网络 —</span></span>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="banners">
+    <div class="banner banner-muted" id="bnOffline" hidden>
+      <svg class="ico"><use href="#i-warn"/></svg>
+      <div><b>与设备的连接已断开</b><span id="bnOfflineText">下面是断开前的数据, 不是实时状态. 正在重试…</span></div>
+    </div>
+    <div class="banner banner-danger" id="bnWater" hidden>
+      <svg class="ico"><use href="#i-warn"/></svg>
+      <div><b>缺水或探头开路</b><span>已停止全部雾化, 禁止开启. 加水后不会自动恢复, 需要手动重新开启.</span></div>
+    </div>
+    <div class="banner banner-warn" id="bnGuard" hidden>
+      <svg class="ico"><use href="#i-warn"/></svg>
+      <div><b>缺水保护已关闭</b><span id="bnGuardText">无水运行会烧坏雾化片. 重启设备后保护会自动恢复.</span></div>
+      <button class="btn btn-small" id="bnGuardBtn" type="button">重新启用</button>
+    </div>
+    <div class="banner banner-warn" id="bnSave" hidden>
+      <svg class="ico"><use href="#i-warn"/></svg>
+      <div><b>参数保存失败</b><span>当前参数已生效, 但没有写入存储, 断电后会丢失. 设备会自动重试.</span></div>
+    </div>
+  </div>
+
+  <!-- 页面一: 运行总览 -->
+  <section class="page" id="page-home">
+    <div class="grid grid-2">
+      <article class="card">
+        <div class="tile-head"><svg class="ico"><use href="#i-waves"/></svg>雾化通道</div>
+        <div class="tile-num" id="tRun">— / —</div>
+        <div class="tile-sub" id="tRunSub">当前运行</div>
+      </article>
+      <article class="card">
+        <div class="tile-head"><svg class="ico ok"><use href="#i-drop"/></svg>水位检测</div>
+        <div class="tile-num" id="tWater">—</div>
+        <div class="tile-sub" id="tWaterSub">—</div>
+      </article>
+      <article class="card">
+        <div class="tile-head"><svg class="ico ok"><use href="#i-net"/></svg>网络连接</div>
+        <div class="tile-num" id="tNet">—</div>
+        <div class="tile-sub" id="tNetSub">—</div>
+      </article>
+      <article class="card">
+        <div class="tile-head"><svg class="ico"><use href="#i-chart"/></svg>系统运行</div>
+        <div class="tile-num" id="tUp">—</div>
+        <div class="tile-sub">设备运行时间</div>
+      </article>
+    </div>
+
+    <div class="section"><h2>四路雾化运行状态</h2>
+      <button class="btn btn-small btn-danger" id="homeAllOff" type="button">全部关闭</button></div>
+    <div class="grid grid-2 grid-ch" id="homeChannels"></div>
+
+    <div class="section"><h2>水位与安全</h2><span class="state" id="wChip">—</span></div>
+    <div class="grid">
+      <article class="card card-wide">
+        <dl class="kv kv-cols">
+          <div class="kv"><dt>水位检测</dt><dd id="wLevel">—</dd>
+            <dt>缺水保护</dt><dd id="wGuard">—</dd>
+            <dt>保护是否触发</dt><dd id="wBlocked">—</dd></div>
+          <div class="kv"><dt>允许开启雾化</dt><dd id="wCan">—</dd>
+            <dt>最近一次保护停机</dt><dd id="wLast">—</dd></div>
+        </dl>
+        <p class="note">探头只给出"有水 / 缺水"两种读数, 没有水位百分比.</p>
+      </article>
+    </div>
+
+    <div class="section"><h2>灯光状态</h2><span class="state" id="hLedOn">—</span></div>
+    <div class="grid">
+      <article class="card card-wide">
+        <div class="led-row">
+          <div class="led-dot" id="hLedGlow"><i id="hLedSwatch"></i></div>
+          <div class="led-info">
+            <b id="hLedTitle">WS2812</b>
+            <div>当前模式: <span id="hLedMode">—</span></div>
+            <div><span>亮度: <span id="hLedBright">—</span></span><span>颜色: <span id="hLedColor">—</span></span></div>
+          </div>
+        </div>
+      </article>
+    </div>
+
+    <div class="section"><h2>网络与系统信息</h2><span class="state" id="nChip">—</span></div>
+    <div class="grid">
+      <article class="card card-wide">
+        <div class="kv-cols">
+          <dl class="kv">
+            <dt>WiFi 模式</dt><dd id="nMode">—</dd>
+            <dt>WiFi 名称</dt><dd id="nSsid">—</dd>
+            <dt>设备 IP</dt><dd id="nIp">—</dd>
+            <dt>信号强度</dt><dd id="nRssi">—</dd>
+            <dt>热点</dt><dd id="nAp">—</dd>
+            <dt>访问地址</dt><dd id="nUrls">—</dd>
+            <dt>最近重启原因</dt><dd id="sReset">—</dd>
+          </dl>
+          <dl class="kv">
+            <dt>芯片型号</dt><dd id="sChip">—</dd>
+            <dt>固件版本</dt><dd id="sFw">—</dd>
+            <dt>ESP-IDF</dt><dd id="sIdf">—</dd>
+            <dt>运行时间</dt><dd id="sUp">—</dd>
+            <dt>Flash 容量</dt><dd id="sFlash">—</dd>
+            <dt>PSRAM 容量</dt><dd id="sPsram">—</dd>
+            <dt>剩余内部堆内存</dt><dd id="sHeap">—</dd>
+            <dt>最低剩余堆内存</dt><dd id="sHeapMin">—</dd>
+            <dt>剩余 PSRAM</dt><dd id="sPsramFree">—</dd>
+            <dt>固件 / 应用分区</dt><dd id="sApp">—</dd>
+          </dl>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- 页面二: 雾化控制 -->
+  <section class="page" id="page-mist" hidden>
+    <div class="panel">
+      <div class="panel-row">
+        <div>
+          <div class="panel-label">运行通道</div>
+          <div class="panel-num" id="mRun">— / —</div>
+        </div>
+        <div class="panel-actions">
+          <button class="pill-btn solid" id="allOn" type="button">全部开启</button>
+          <button class="pill-btn" id="allOff" type="button">全部关闭</button>
+        </div>
+      </div>
+      <div class="panel-row">
+        <span class="state" id="saveChip">—</span>
+        <label class="switch-row">
+          <span>缺水保护</span>
+          <input class="switch" type="checkbox" id="guardSw">
+        </label>
+      </div>
+    </div>
+    <div class="grid grid-2 grid-ch" id="mistChannels"></div>
+    <p class="note">功率是相对输出量 (间歇输出的时间比例), 不是实测电功率. 滑块右上角的数值可以点击后直接输入.</p>
+  </section>
+
+  <!-- 页面三: 灯光设置 -->
+  <section class="page" id="page-light" hidden>
+    <div class="grid">
+      <article class="card">
+        <div class="card-head"><h2>灯光模式</h2><span class="state" id="lChip">—</span></div>
+        <div class="modes" id="ledModes"></div>
+        <p class="note" id="lAlarm" hidden>缺水保护生效中: 不管选哪种灯光, 灯都显示红色闪烁.</p>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>颜色</h2><span class="swatch swatch-big" id="lSwatch"></span></div>
+        <div class="field">
+          <label for="ledPicker">选择颜色</label>
+          <input type="color" id="ledPicker" value="#20a0ff">
+        </div>
+        <div class="field">
+          <label for="ledHex">HEX</label>
+          <input class="input" type="text" id="ledHex" maxlength="7" spellcheck="false" autocomplete="off" placeholder="#20A0FF">
+        </div>
+        <div class="field">
+          <label>RGB</label>
+          <div class="rgb">
+            <input class="input" type="number" id="ledR" min="0" max="255" step="1" inputmode="numeric" aria-label="红">
+            <input class="input" type="number" id="ledG" min="0" max="255" step="1" inputmode="numeric" aria-label="绿">
+            <input class="input" type="number" id="ledB" min="0" max="255" step="1" inputmode="numeric" aria-label="蓝">
+          </div>
+        </div>
+        <p class="note">颜色用于"单色常亮"和"呼吸"两种模式.</p>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>亮度</h2><span class="value" id="lBrightVal">—</span></div>
+        <input class="range" type="range" id="ledBright" min="0" max="100" step="1" aria-label="亮度">
+        <p class="note">设置会自动保存, 重启后保持.</p>
+      </article>
+    </div>
+  </section>
+
+  <!-- 页面四: 网络管理 -->
+  <section class="page" id="page-net" hidden>
+    <div class="grid">
+      <article class="card">
+        <div class="card-head"><h2>当前连接</h2><span class="state" id="netChip">—</span></div>
+        <dl class="kv">
+          <dt>WiFi 模式</dt><dd id="pMode">—</dd>
+          <dt>保存的路由器</dt><dd id="pSsid">—</dd>
+          <dt>连接状态</dt><dd id="pState">—</dd>
+          <dt>IP 地址</dt><dd id="pIp">—</dd>
+          <dt>信号</dt><dd id="pRssi">—</dd>
+          <dt>热点</dt><dd id="pAp">—</dd>
+          <dt>访问地址</dt><dd id="pUrls">—</dd>
+        </dl>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>连接 WiFi</h2>
+          <button class="btn" id="scanBtn" type="button">扫描</button></div>
+        <div class="scan-list" id="scanList"><p class="note">点"扫描"查找附近的 WiFi, 或者直接在下面输入名称.</p></div>
+        <div class="field">
+          <label for="wSsid">WiFi 名称</label>
+          <input class="input" type="text" id="wSsid" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="wPass">密码</label>
+          <div class="pass">
+            <input class="input" type="password" id="wPass" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button class="btn btn-small" id="wPassShow" type="button">显示</button>
+          </div>
+        </div>
+        <p class="note">隐藏的 WiFi 不会出现在列表里, 直接输入它的名称即可. 没有密码的 WiFi 把密码留空.</p>
+        <button class="btn btn-primary btn-block" id="wConnect" type="button">连接</button>
+        <div class="result" id="wResult" hidden></div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>管理口令</h2><span class="state" id="keyChip">—</span></div>
+        <p class="note" id="keyNote">经路由器访问时, 修改设置需要管理口令. 口令每台设备不同, 用串口命令 admin 查看.</p>
+        <button class="btn" id="keyForget" type="button">让本浏览器忘记口令</button>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>清除 WiFi</h2></div>
+        <p class="note">只删除保存的路由器名称和密码, 雾化参数和灯光设置不受影响. 清除后设备回到热点配网模式.</p>
+        <button class="btn btn-danger" id="wClear" type="button">清除已保存的 WiFi</button>
+      </article>
+    </div>
+  </section>
+</main>
+
+<footer class="foot"><div><span class="state" id="footState">正在连接…</span></div></footer>
+
+<div class="modal" id="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <h3 id="modalTitle"></h3>
+    <p id="modalText"></p>
+    <div class="modal-actions">
+      <button class="btn" id="modalCancel" type="button">取消</button>
+      <button class="btn btn-danger" id="modalOk" type="button">确定</button>
+    </div>
+  </div>
+</div>
+<div class="modal" id="keyModal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="keyTitle">
+    <h3 id="keyTitle">输入管理口令</h3>
+    <p id="keyText">修改设置需要管理口令. 用串口命令 admin 查看, 共 10 个字符.</p>
+    <div class="field">
+      <input class="input" type="password" id="keyInput" maxlength="10" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="管理口令">
+    </div>
+    <div class="modal-actions">
+      <button class="btn" id="keyCancel" type="button">取消</button>
+      <button class="btn btn-primary" id="keyOk" type="button">确定</button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

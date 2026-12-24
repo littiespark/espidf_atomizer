@@ -1,0 +1,1056 @@
+'use strict';
+// 雾化器管理界面. 所有外部文字 (WiFi 名称等) 都用 textContent 写入, 不拼 HTML.
+
+const $ = (id) => document.getElementById(id);
+const POLL_MS = 1000;
+const POLL_HIDDEN_MS = 5000;
+const REQUEST_TIMEOUT_MS = 5000;
+const TIMER_PRESETS = [0, 5, 10, 15, 30, 60, 120];
+const LED_NAMES = {
+  status: '状态指示', off: '关闭', solid: '单色常亮', breathe: '呼吸', rainbow: '彩虹',
+  aurora: '极光', ocean: '海浪', candle: '烛光', sunset: '日落',
+};
+const STOP_TEXT = { none: '—', user: '手动关闭', timer: '定时结束', water: '缺水停机', fault: '驱动错误' };
+
+let st = null;              // 最近一次 /api/status
+let sysInfo = null;         // 最近一次 /api/system
+let online = false;
+let lastOkAt = 0;
+let epoch = 0;              // 每次提交加一: 提交前发出的状态请求回来时作废
+let polling = false;
+let pollTimer = null;
+const locks = new Set();    // 正在编辑或提交中的控件, 状态刷新时跳过
+const homeCards = [];
+const mistCards = [];
+let ledModesBuilt = false;
+let scanTimer = null;
+let connectShown = 'idle';
+
+// ---- 小工具 ----------------------------------------------------------------
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+function setChip(node, text, kind) {
+  setText(node, text);
+  const cls = 'state' + (kind && kind !== 'off' ? ' is-' + kind : '');
+  if (node.className !== cls) node.className = cls;
+}
+// 顶部状态条: 图标后面的文字
+function setBar(node, text, kind) {
+  setText(node.lastElementChild, text);
+  const cls = 'state' + (kind && kind !== 'ok' ? ' is-' + kind : '');
+  if (node.className !== cls) node.className = cls;
+}
+function setTile(node, text, kind) {
+  setText(node, text);
+  const cls = 'tile-num' + (kind ? ' is-' + kind : '');
+  if (node.className !== cls) node.className = cls;
+}
+function setHidden(node, hidden) {
+  if (node.hidden !== hidden) node.hidden = hidden;
+}
+function fmtDuration(s) {
+  s = Math.max(0, Math.floor(s));
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  if (d) return d + ' 天 ' + h + ' 小时';
+  if (h) return h + ' 小时 ' + m + ' 分';
+  if (m) return m + ' 分 ' + (s % 60) + ' 秒';
+  return s + ' 秒';
+}
+function fmtUptime(s) {
+  const d = Math.floor(s / 86400);
+  const p = (n) => String(n).padStart(2, '0');
+  const t = p(Math.floor(s % 86400 / 3600)) + ':' + p(Math.floor(s % 3600 / 60)) + ':' + p(s % 60);
+  return d ? d + ' 天 ' + t : t;
+}
+function fmtClock(s) {
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  const mm = String(m).padStart(2, '0'), ss = String(x).padStart(2, '0');
+  return h ? h + ':' + mm + ':' + ss : mm + ':' + ss;
+}
+function fmtBytes(n) {
+  if (n === null || n === undefined) return '未知';
+  if (n >= 1048576) return (n / 1048576).toFixed(n % 1048576 ? 2 : 0) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+function fmtKhz(hz) {
+  return String(Math.round(hz) / 1000);
+}
+function fmtTimer(min) {
+  if (!min) return '不定时';
+  return min % 60 === 0 ? (min / 60) + ' 小时' : min + ' 分钟';
+}
+function rssiQuality(rssi) {
+  if (rssi >= -55) return { bars: 4, text: '优' };
+  if (rssi >= -65) return { bars: 3, text: '良' };
+  if (rssi >= -75) return { bars: 2, text: '一般' };
+  return { bars: 1, text: '弱' };
+}
+function utf8Length(text) {
+  return new TextEncoder().encode(text).length;
+}
+
+let toastTimer = null;
+function toast(text, isError) {
+  const t = $('toast');
+  t.textContent = text;
+  t.className = 'toast' + (isError ? ' is-err' : '');
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, isError ? 4500 : 2200);
+}
+
+let modalResolve = null;
+function confirmDialog(title, text, okLabel) {
+  $('modalTitle').textContent = title;
+  $('modalText').textContent = text;
+  $('modalOk').textContent = okLabel || '确定';
+  $('modal').hidden = false;
+  $('modalCancel').focus();
+  return new Promise((resolve) => { modalResolve = resolve; });
+}
+function closeModal(result) {
+  $('modal').hidden = true;
+  if (modalResolve) {
+    const r = modalResolve;
+    modalResolve = null;
+    r(result);
+  }
+}
+
+// ---- 管理口令 --------------------------------------------------------------
+// 经路由器访问时, 修改类请求要带口令. 验证通过后记在本浏览器里.
+
+let adminKey = '';
+try { adminKey = localStorage.getItem('adminKey') || ''; } catch (e) { /* 无痕模式: 只在本次生效 */ }
+
+function storeKey(key) {
+  adminKey = key;
+  try {
+    if (key) localStorage.setItem('adminKey', key);
+    else localStorage.removeItem('adminKey');
+  } catch (e) { /* 存不了就只在本次生效 */ }
+}
+
+let keyResolve = null;
+function askKey(wrong) {
+  $('keyText').textContent = wrong ? '口令不对, 请重新输入. 注意区分相似的字符.'
+    : '修改设置需要管理口令. 用串口命令 admin 查看, 共 10 个字符.';
+  $('keyText').className = wrong ? 'is-err' : '';
+  $('keyInput').value = '';
+  $('keyModal').hidden = false;
+  $('keyInput').focus();
+  return new Promise((resolve) => { keyResolve = resolve; });
+}
+function closeKeyModal(value) {
+  $('keyModal').hidden = true;
+  $('keyInput').value = '';
+  if (keyResolve) {
+    const r = keyResolve;
+    keyResolve = null;
+    r(value);
+  }
+}
+
+// ---- 请求 ------------------------------------------------------------------
+
+// 需要口令时弹窗询问, 输对了再重发原来的请求; 取消则按失败处理.
+async function api(method, path, body) {
+  let wrong = false;
+  for (;;) {
+    try {
+      const data = await apiOnce(method, path, body);
+      return data;
+    } catch (e) {
+      if (e.code !== 'auth_required' && e.code !== 'bad_key') throw e;
+      if (e.code === 'bad_key' && adminKey) wrong = true;
+      storeKey('');
+      const key = await askKey(wrong);
+      if (key === null) throw new Error('没有输入管理口令, 设置未修改');
+      storeKey(key);
+      wrong = true;
+    }
+  }
+}
+
+async function apiOnce(method, path, body) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const opt = { method, signal: ctl.signal, cache: 'no-store' };
+    if (method === 'POST') {
+      opt.headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'wuhuaqi' };
+      if (adminKey) opt.headers['X-Admin-Key'] = adminKey;
+      opt.body = JSON.stringify(body || {});
+    }
+    const res = await fetch(path, opt);
+    let data = null;
+    try { data = await res.json(); } catch (e) { /* 不是 JSON */ }
+    if (!res.ok || !data || data.ok === false) {
+      const err = new Error((data && data.message) || ('请求失败 (' + res.status + ')'));
+      err.code = data && data.error;
+      throw err;
+    }
+    return data;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('设备没有响应');
+    if (e instanceof TypeError) throw new Error('连接不上设备');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 提交一次修改. 成功或失败后都立即重新读取实际状态.
+async function submit(path, body, okText) {
+  epoch++;
+  try {
+    const data = await api('POST', path, body);
+    if (okText) toast(okText);
+    return data;
+  } catch (e) {
+    toast(e.message, true);
+    return null;
+  } finally {
+    epoch++;
+    refreshNow();
+  }
+}
+
+function setOnline(isOnline) {
+  online = isOnline;
+  document.body.classList.toggle('stale', !isOnline);
+  setChip($('footState'), isOnline ? '在线 · 自动刷新' : '离线 · 正在重试', isOnline ? 'ok' : 'danger');
+  setHidden($('bnOffline'), isOnline || !st);
+  if (!isOnline) {
+    if (st) {
+      const ago = Math.round((Date.now() - lastOkAt) / 1000);
+      setText($('bnOfflineText'), '下面是 ' + fmtDuration(ago) + '前的数据, 不是实时状态. 正在重试…');
+    } else {
+      setText($('devSub'), '连接不上设备, 正在重试…');
+    }
+  }
+}
+
+async function poll() {
+  if (polling) return;
+  polling = true;
+  const startEpoch = epoch;
+  let again = false;
+  try {
+    const data = await api('GET', '/api/status');
+    if (startEpoch !== epoch) {
+      again = true;           // 读取期间有修改提交, 这份可能是旧的
+    } else {
+      st = data;
+      lastOkAt = Date.now();
+      setOnline(true);
+      render();
+    }
+  } catch (e) {
+    setOnline(false);
+  } finally {
+    polling = false;
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, again ? 0 : (document.hidden ? POLL_HIDDEN_MS : POLL_MS));
+  }
+}
+function refreshNow() {
+  clearTimeout(pollTimer);
+  poll();
+}
+
+async function loadSystem() {
+  try {
+    sysInfo = await api('GET', '/api/system');
+    renderSystem();
+  } catch (e) { /* 下次再试; 在线状态由 poll 负责 */ }
+}
+
+// ---- 构建通道卡片 (只建一次) ------------------------------------------------
+
+function buildHomeCard(c) {
+  const card = el('article', 'card');
+  const head = el('div', 'ch-head');
+  const chip = el('span', 'state', '—');
+  head.append(el('h2', '', c.name), chip);
+  const rows = {};
+  const table = (pairs) => {
+    const kv = el('dl', 'kv');
+    pairs.forEach(([key, label]) => {
+      const dd = el('dd', '', '—');
+      kv.append(el('dt', '', label), dd);
+      rows[key] = dd;
+    });
+    return kv;
+  };
+  const bar = el('div', 'bar');
+  const fill = el('i');
+  bar.append(fill);
+  card.append(head, el('div', 'ch-gpio', 'GPIO ' + c.gpio),
+    table([['sw', '开关设定'], ['freq', '频率'], ['duty', '占空比'], ['power', '设定功率']]), bar,
+    table([['timer', '定时时长'], ['remain', '剩余时间'], ['reason', '停机原因']]));
+  $('homeChannels').append(card);
+  return { chip, rows, bar, fill };
+}
+
+// 滑块 + 数字框. current() 给出固件里的当前值 (界面单位), send(v) 提交.
+function bindPair(o) {
+  const commit = async (value) => {
+    if (!Number.isFinite(value) || value < o.min || value > o.max) {
+      toast(o.label + '应在 ' + o.min + ' ~ ' + o.max + ' 之间', true);
+      locks.delete(o.key);
+      render();
+      return;
+    }
+    if (value === o.current()) {
+      locks.delete(o.key);
+      render();
+      return;
+    }
+    await o.send(value);          // 提交期间保持锁定, 旧状态不会盖掉新值
+    locks.delete(o.key);
+    render();
+  };
+  o.range.addEventListener('input', () => {
+    locks.add(o.key);
+    o.num.value = o.range.value;
+  });
+  o.range.addEventListener('change', () => commit(Number(o.range.value)));
+  o.num.addEventListener('focus', () => locks.add(o.key));
+  o.num.addEventListener('input', () => locks.add(o.key));
+  o.num.addEventListener('keydown', (e) => { if (e.key === 'Enter') o.num.blur(); });
+  // 离开输入框或按回车时提交. 两个事件可能先后都来, 第二次因为锁已释放而跳过.
+  const commitNum = () => {
+    if (!locks.has(o.key) || o.busy) return;
+    o.busy = true;
+    commit(o.num.value === '' ? NaN : o.round(Number(o.num.value))).finally(() => { o.busy = false; });
+  };
+  o.num.addEventListener('blur', commitNum);
+  o.num.addEventListener('change', commitNum);
+}
+
+// 一行: 左边名称, 右边可以直接输入的数值; 下面是整行宽的滑块.
+function pairField(card, id, label, unit, min, max, step) {
+  const field = el('div', 'field');
+  const head = el('div', 'field-head');
+  const left = el('div');
+  const lab = el('label', '', label);
+  const hint = el('small', '', '');
+  left.append(lab, hint);
+  const box = el('div', 'num-box');
+  const num = el('input');
+  num.type = 'number';
+  num.inputMode = 'decimal';
+  num.id = id;
+  lab.htmlFor = id;
+  box.append(num, el('span', '', unit));
+  head.append(left, box);
+  const range = el('input', 'range');
+  range.type = 'range';
+  range.setAttribute('aria-label', label);
+  [range, num].forEach((x) => { x.min = min; x.max = max; x.step = step; });
+  field.append(head, range);
+  card.append(field);
+  return { range, num, hint };
+}
+
+function buildMistCard(c, limits) {
+  const ch = c.ch;
+  const card = el('article', 'card');
+  const head = el('div', 'ch-head big');
+  const sw = el('input', 'switch');
+  sw.type = 'checkbox';
+  sw.setAttribute('aria-label', c.name + ' 开关');
+  head.append(el('h2', '', '通道 ' + c.name), sw);
+  const stateB = el('span', '', '—');
+  const sub = el('div', 'ch-gpio', 'GPIO ' + c.gpio + ' · ');
+  sub.append(stateB);
+  card.append(head, sub);
+
+  const fMin = limits.freq_min_hz / 1000, fMax = limits.freq_max_hz / 1000;
+  const freq = pairField(card, 'freq' + ch, '频率', 'kHz', fMin, fMax, 0.1);
+  const duty = pairField(card, 'duty' + ch, '占空比', '%', limits.duty_min_pct, limits.duty_max_pct, 1);
+  const power = pairField(card, 'power' + ch, '功率', '%', 0, limits.power_max_pct, 1);
+
+  const tField = el('div', 'field');
+  const tLabel = el('label', '', '定时关闭');
+  const tPair = el('div', 'pair pair-timer');
+  const sel = el('select', 'input');
+  sel.id = 'timer' + ch;
+  tLabel.htmlFor = sel.id;
+  TIMER_PRESETS.forEach((m) => {
+    const opt = el('option', '', fmtTimer(m));
+    opt.value = String(m);
+    sel.append(opt);
+  });
+  const custom = el('option', '', '自定义…');
+  custom.value = 'custom';
+  sel.append(custom);
+  const tNum = el('input', 'input');
+  tNum.type = 'number';
+  tNum.inputMode = 'numeric';
+  tNum.min = 1;
+  tNum.max = limits.timer_max_min;
+  tNum.step = 1;
+  tNum.placeholder = '分钟';
+  tNum.setAttribute('aria-label', c.name + ' 自定义定时 (分钟)');
+  tNum.hidden = true;
+  tPair.append(tNum, sel);      // 数字框在前: 隐藏时样式让下拉框占满整行
+  tField.append(tLabel, tPair);
+  card.append(tField);
+
+  const foot = el('div', 'ch-foot');
+  const remainB = el('b', '', '--:--');
+  const reasonB = el('b', '', '—');
+  const f1 = el('span', '', '剩余时间: ');
+  f1.append(remainB);
+  const f2 = el('span', '', '停机原因: ');
+  f2.append(reasonB);
+  foot.append(f1, f2);
+  card.append(foot);
+  $('mistChannels').append(card);
+
+  const cur = () => st.channels[ch];
+  const send = (body, okText) => submit('/api/channel', Object.assign({ ch }, body), okText);
+
+  sw.addEventListener('change', async () => {
+    locks.add('sw' + ch);
+    await send({ on: sw.checked });
+    locks.delete('sw' + ch);
+    render();
+  });
+  bindPair({ key: 'freq' + ch, label: '频率', range: freq.range, num: freq.num, min: fMin, max: fMax,
+    round: (v) => Math.round(v * 1000) / 1000, current: () => cur().freq_hz / 1000,
+    send: (v) => send({ freq_hz: Math.round(v * 1000) }) });
+  bindPair({ key: 'duty' + ch, label: '占空比', range: duty.range, num: duty.num,
+    min: limits.duty_min_pct, max: limits.duty_max_pct, round: Math.round,
+    current: () => cur().duty_pct, send: (v) => send({ duty_pct: v }) });
+  bindPair({ key: 'power' + ch, label: '功率', range: power.range, num: power.num,
+    min: 0, max: limits.power_max_pct, round: Math.round,
+    current: () => cur().power_pct, send: (v) => send({ power_pct: v }) });
+
+  const timerKey = 'timer' + ch;
+  const sendTimer = async (min) => {
+    await send({ timer_min: min });
+    locks.delete(timerKey);
+    render();
+  };
+  sel.addEventListener('change', () => {
+    locks.add(timerKey);
+    if (sel.value === 'custom') {
+      tNum.hidden = false;
+      tNum.value = cur().timer_min || '';
+      tNum.focus();
+    } else {
+      tNum.hidden = true;
+      sendTimer(Number(sel.value));
+    }
+  });
+  tNum.addEventListener('focus', () => locks.add(timerKey));
+  tNum.addEventListener('keydown', (e) => { if (e.key === 'Enter') tNum.blur(); });
+  tNum.addEventListener('blur', () => {
+    if (!locks.has(timerKey)) return;
+    const v = Number(tNum.value);
+    if (tNum.value === '' || !Number.isInteger(v) || v < 1 || v > limits.timer_max_min) {
+      if (tNum.value !== '') toast('定时应为 1 ~ ' + limits.timer_max_min + ' 分钟的整数', true);
+      locks.delete(timerKey);
+      render();
+      return;
+    }
+    if (v === cur().timer_min) {
+      locks.delete(timerKey);
+      render();
+      return;
+    }
+    sendTimer(v);
+  });
+
+  return { sw, freq, duty, power, sel, tNum, stateB, remainB, reasonB };
+}
+
+function buildLedModes(modes) {
+  const box = $('ledModes');
+  modes.forEach((name) => {
+    const b = el('button', 'btn', LED_NAMES[name] || name);
+    b.type = 'button';
+    b.dataset.mode = name;
+    b.addEventListener('click', () => submit('/api/led', { mode: name }));
+    box.append(b);
+  });
+  ledModesBuilt = true;
+}
+
+// ---- 渲染 ------------------------------------------------------------------
+
+function stateInfo(c) {
+  switch (c.state) {
+    case 'running': return { text: '运行中', kind: 'ok' };
+    case 'zero_power': return { text: '已开启, 功率为 0', kind: 'warn' };
+    case 'blocked': return { text: '缺水, 禁止开启', kind: 'danger' };
+    default: return { text: '已关闭', kind: 'off' };
+  }
+}
+
+function setIfFree(key, input, value) {
+  if (locks.has(key) || document.activeElement === input) return;
+  const text = String(value);
+  if (input.value !== text) input.value = text;
+}
+
+function renderChannels() {
+  const blocked = st.water.blocked;
+  st.channels.forEach((c, i) => {
+    if (!homeCards[i]) homeCards[i] = buildHomeCard(c);
+    if (!mistCards[i]) mistCards[i] = buildMistCard(c, st.limits);
+    const info = stateInfo(c);
+    const remain = c.on && c.remaining_s ? fmtClock(c.remaining_s) : (c.on ? '不定时' : '--:--');
+    const reason = c.on ? '—' : (STOP_TEXT[c.stop_reason] || c.stop_reason);
+
+    const h = homeCards[i];
+    setChip(h.chip, info.text, info.kind);
+    setText(h.rows.sw, c.on ? '开启' : '关闭');
+    setText(h.rows.freq, fmtKhz(c.freq_actual_hz) + ' kHz');
+    setText(h.rows.duty, c.duty_pct + ' %');
+    setText(h.rows.power, c.power_pct + ' %');
+    setText(h.rows.timer, fmtTimer(c.timer_min));
+    setText(h.rows.remain, remain);
+    setText(h.rows.reason, reason);
+    h.fill.style.width = c.power_pct + '%';
+    h.bar.classList.toggle('idle', c.state !== 'running');
+
+    const m = mistCards[i];
+    if (!locks.has('sw' + i)) {
+      m.sw.checked = c.on;
+      m.sw.disabled = blocked && !c.on;     // 缺水时不能开, 但已开的总能关
+    }
+    const khz = c.freq_hz / 1000;
+    setIfFree('freq' + i, m.freq.range, khz);
+    setIfFree('freq' + i, m.freq.num, khz);
+    setText(m.freq.hint, '实际 ' + fmtKhz(c.freq_actual_hz) + ' kHz');
+    setIfFree('duty' + i, m.duty.range, c.duty_pct);
+    setIfFree('duty' + i, m.duty.num, c.duty_pct);
+    setIfFree('power' + i, m.power.range, c.power_pct);
+    setIfFree('power' + i, m.power.num, c.power_pct);
+    setText(m.power.hint, c.power_pct === 0 ? '0% 时不输出' : '');
+    if (!locks.has('timer' + i) && document.activeElement !== m.sel && document.activeElement !== m.tNum) {
+      const preset = TIMER_PRESETS.includes(c.timer_min);
+      m.sel.value = preset ? String(c.timer_min) : 'custom';
+      setHidden(m.tNum, preset);
+      if (!preset) m.tNum.value = c.timer_min;
+    }
+    setText(m.stateB, info.text);
+    setText(m.remainB, remain);
+    setText(m.reasonB, reason);
+  });
+
+  const total = st.channels.length;
+  const onCount = st.channels.filter((c) => c.on).length;
+  const runCount = st.channels.filter((c) => c.state === 'running').length;
+  setTile($('tRun'), runCount + ' / ' + total, blocked ? 'danger' : '');
+  setText($('tRunSub'), blocked ? '缺水停机' : (onCount === runCount ? '当前运行' : '当前运行, 已开启 ' + onCount + ' 路'));
+  setText($('mRun'), runCount + ' / ' + total);
+  $('allOn').disabled = blocked;
+}
+
+function agoText(uptimeAtEvent) {
+  const ago = Math.max(0, st.sys.uptime_s - uptimeAtEvent);
+  return fmtDuration(ago) + '前 (上电后 ' + fmtDuration(uptimeAtEvent) + ')';
+}
+
+function renderWater() {
+  const w = st.water;
+  setBar($('sbWater'), w.level_ok ? '水位正常' : '缺水', w.level_ok ? 'ok' : 'danger');
+  setTile($('tWater'), w.level_ok ? '水位正常' : '缺水', w.level_ok ? 'ok' : 'danger');
+  setText($('tWaterSub'), w.protection ? '缺水保护已启用' : '缺水保护已关闭');
+  setChip($('wChip'), w.blocked ? '保护已触发' : (w.protection ? '正常' : '保护已关闭'),
+    w.blocked ? 'danger' : (w.protection ? 'ok' : 'warn'));
+  setText($('wLevel'), w.level_ok ? '有水' : '缺水或探头开路');
+  setText($('wGuard'), w.protection ? '已启用' : '已关闭');
+  setText($('wBlocked'), w.blocked ? '是' : '否');
+  setText($('wCan'), w.can_start ? '允许' : '禁止 (缺水)');
+  setText($('wLast'), w.last_trip_uptime_s === null ? '上电以来没有'
+    : agoText(w.last_trip_uptime_s) + ', 共 ' + w.trip_count + ' 次');
+
+  setHidden($('bnWater'), !w.blocked);
+  setHidden($('bnGuard'), w.protection);
+  setText($('bnGuardText'), (w.level_ok ? '' : '当前检测为缺水. ') +
+    '无水运行会烧坏雾化片. 重启设备后保护会自动恢复.');
+  if (!locks.has('guard')) $('guardSw').checked = w.protection;
+
+  const save = st.save;
+  setChip($('saveChip'), save === 'saved' ? '参数已保存' : (save === 'pending' ? '正在保存…' : '保存失败'),
+    save === 'saved' ? 'ok' : (save === 'pending' ? 'warn' : 'danger'));
+  setHidden($('bnSave'), save !== 'error');
+}
+
+function hexToRgb(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function rgbToHex(r, g, b) {
+  return '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+
+function renderLed() {
+  const l = st.led;
+  if (!ledModesBuilt) buildLedModes(l.modes);
+  const name = LED_NAMES[l.mode] || l.mode;
+  const pct = Math.round(l.brightness * 100 / l.brightness_max);
+
+  setChip($('hLedOn'), l.alarm ? '缺水报警 (红闪)' : (l.on ? '已开启' : '已关闭'), l.alarm ? 'danger' : (l.on ? 'ok' : 'off'));
+  setText($('hLedTitle'), 'WS2812' + (l.gpio !== undefined ? ' · GPIO' + l.gpio : ''));
+  setText($('hLedMode'), name);
+  setText($('hLedColor'), l.color);
+  setText($('hLedBright'), pct + ' % (' + l.brightness + ' / ' + l.brightness_max + ')');
+  const dot = $('hLedSwatch');
+  dot.style.background = l.on ? l.color : '';
+  dot.style.boxShadow = l.on ? '0 0 0 7px ' + l.color + '33, 0 0 18px ' + l.color + '88' : '';
+  $('lSwatch').style.background = l.color;
+  $('lSwatch').style.opacity = String(0.25 + 0.75 * l.brightness / l.brightness_max);
+  setChip($('lChip'), l.alarm ? '缺水报警' : (l.on ? name : '已关闭'), l.alarm ? 'danger' : (l.on ? 'ok' : 'off'));
+  setHidden($('lAlarm'), !l.alarm);
+  document.querySelectorAll('#ledModes .btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === l.mode);
+  });
+
+  if (!locks.has('ledColor')) {
+    const [r, g, b] = hexToRgb(l.color);
+    setIfFree('ledColor', $('ledPicker'), l.color.toLowerCase());
+    setIfFree('ledColor', $('ledHex'), l.color);
+    setIfFree('ledColor', $('ledR'), r);
+    setIfFree('ledColor', $('ledG'), g);
+    setIfFree('ledColor', $('ledB'), b);
+  }
+  setIfFree('ledBright', $('ledBright'), pct);
+  if (!locks.has('ledBright')) setText($('lBrightVal'), pct + ' %');
+}
+
+function isIp(text) {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(text);
+}
+function fillUrls(node, w) {
+  const urls = [];
+  if (w.ap_on) {
+    urls.push('http://' + w.ap_domain);
+    if (isIp(w.ap_ip)) urls.push('http://' + w.ap_ip);
+  }
+  if (w.sta_connected) {
+    if (w.mdns_host) urls.push('http://' + w.mdns_host);
+    if (isIp(w.sta_ip)) urls.push('http://' + w.sta_ip);
+  }
+  const key = urls.join(' ');
+  if (node.dataset.key === key) return;
+  node.dataset.key = key;
+  node.textContent = urls.length ? '' : '—';
+  urls.forEach((u) => {
+    const a = el('a', '', u);
+    a.href = u + '/';
+    node.append(a);
+  });
+}
+
+function renderWifi() {
+  const w = st.wifi;
+  let label = '未启动', kind = 'off';
+  if (w.started) {
+    if (w.sta_connected) { label = '已连接路由器'; kind = 'ok'; }
+    else if (w.sta_configured) { label = '正在连接路由器'; kind = 'warn'; }
+    else { label = '热点配网'; kind = 'warn'; }
+  }
+  setBar($('sbNet'), w.sta_connected ? 'WiFi 已连接' : label, kind);
+  setTile($('tNet'), !w.started ? '未启动' : (w.sta_connected ? '已连接' : (w.sta_configured ? '连接中' : '热点配网')),
+    w.sta_connected ? 'ok' : (w.started ? 'warn' : 'danger'));
+  setText($('tNetSub'), w.started ? w.mode + ' 模式' : '—');
+  setChip($('nChip'), label, kind);
+  setChip($('netChip'), label, kind);
+  setText($('devSub'), (sysInfo ? sysInfo.chip : 'ESP32-S3') + ' · 设备管理中心');
+
+  const mode = w.started ? w.mode : '—';
+  const ssid = w.sta_configured ? w.sta_ssid : '没有保存';
+  const ip = w.sta_connected ? w.sta_ip : '—';
+  let rssi = '—';
+  if (w.sta_connected && w.rssi !== null) {
+    rssi = w.rssi + ' dBm (' + rssiQuality(w.rssi).text + ')';
+  }
+  let ap = '已关闭';
+  if (w.ap_on) {
+    ap = w.ap_ssid + ', ' + w.ap_clients + ' 台设备';
+    if (w.ap_off_in_s) ap += ', ' + w.ap_off_in_s + ' 秒后关闭';
+  }
+  let state = '没有保存的路由器';
+  if (w.sta_connected) state = '已连接';
+  else if (w.sta_configured) state = w.retry_in_s ? ('未连接, ' + w.retry_in_s + ' 秒后重试') : '正在连接…';
+
+  setText($('nMode'), mode); setText($('pMode'), mode);
+  setText($('nSsid'), ssid); setText($('pSsid'), ssid);
+  setText($('nIp'), ip); setText($('pIp'), ip);
+  setText($('nRssi'), rssi); setText($('pRssi'), rssi);
+  setText($('nAp'), ap); setText($('pAp'), ap);
+  setText($('pState'), state);
+  fillUrls($('nUrls'), w);
+  fillUrls($('pUrls'), w);
+  $('wClear').disabled = !w.sta_configured;
+
+  // 管理口令
+  if (!st.auth_required) {
+    setChip($('keyChip'), '当前不需要', 'ok');
+    setText($('keyNote'), '你是从本机热点访问的, 修改设置不需要管理口令. 经路由器访问时需要, 口令用串口命令 admin 查看.');
+  } else {
+    setChip($('keyChip'), adminKey ? '本浏览器已保存' : '尚未输入', adminKey ? 'ok' : 'warn');
+    setText($('keyNote'), '经路由器访问时, 修改设置需要管理口令. 口令每台设备不同, 用串口命令 admin 查看; 第一次修改设置时会要求输入.');
+  }
+  $('keyForget').disabled = !adminKey;
+
+  // 配网结果
+  const c = w.connect;
+  const box = $('wResult');
+  if (c.state === 'idle') {
+    if (connectShown !== 'idle') box.hidden = true;
+  } else if (c.state === 'connecting') {
+    box.className = 'result is-warn';
+    box.textContent = '正在连接 "' + c.ssid + '"… 设备会暂时离开原来的网络. 如果页面断开, 请连接热点 ' +
+      w.ap_ssid + ' 后打开 http://' + w.ap_domain + ' 查看结果.';
+    box.hidden = false;
+  } else if (c.state === 'success') {
+    box.className = 'result is-ok';
+    let text = '已连接 "' + c.ssid + '", 配置已保存.';
+    if (w.sta_connected && isIp(w.sta_ip)) {
+      text += ' 新地址: http://' + w.sta_ip + (w.mdns_host ? ' 或 http://' + w.mdns_host : '') + '.';
+    }
+    if (w.ap_off_in_s) text += ' 热点将在 ' + w.ap_off_in_s + ' 秒后关闭, 请把手机接回路由器再用新地址访问.';
+    box.textContent = text;
+    box.hidden = false;
+  } else {
+    box.className = 'result is-danger';
+    box.textContent = '连接 "' + c.ssid + '" 失败: ' + (c.message || '原因未知') +
+      (c.reason > 0 ? ' (原因码 ' + c.reason + ')' : '') + '. 原来保存的配置没有改动.';
+    box.hidden = false;
+  }
+  connectShown = c.state;
+}
+
+function renderSystem() {
+  if (!sysInfo) return;
+  const s = sysInfo;
+  setText($('sChip'), s.chip + ' (' + s.cores + ' 核, 版本 v' + Math.floor(s.chip_revision / 100) + '.' +
+    (s.chip_revision % 100) + ')');
+  setText($('sFw'), s.firmware);
+  setText($('sIdf'), s.idf);
+  setText($('sFlash'), fmtBytes(s.flash_size));
+  setText($('sPsram'), s.psram_size ? fmtBytes(s.psram_size) : '未检测到');
+  if (s.app_size !== null && s.app_partition_size !== null) {
+    setText($('sApp'), fmtBytes(s.app_size) + ' / ' + fmtBytes(s.app_partition_size) + ' (' +
+      (s.app_size * 100 / s.app_partition_size).toFixed(1) + ' %)');
+  } else {
+    setText($('sApp'), '未知');
+  }
+  setText($('sReset'), s.reset_reason);
+}
+
+function render() {
+  if (!st) return;
+  renderChannels();
+  renderWater();
+  renderLed();
+  renderWifi();
+  // 运行时间和内存每秒随状态更新; 其余系统信息来自 /api/system.
+  setText($('sUp'), fmtDuration(st.sys.uptime_s));
+  setText($('tUp'), fmtUptime(st.sys.uptime_s));
+  setText($('sHeap'), fmtBytes(st.sys.heap_free));
+  setText($('sHeapMin'), fmtBytes(st.sys.heap_min_free));
+  setText($('sPsramFree'), sysInfo && !sysInfo.psram_size ? '不适用' : fmtBytes(st.sys.psram_free));
+}
+
+// ---- 全局控件 --------------------------------------------------------------
+
+async function setGuard(enabled) {
+  if (!enabled) {
+    const yes = await confirmDialog('关闭缺水保护?',
+      '关闭后, 即使没有水也能开启雾化.\n无水运行会让雾化片干烧, 几秒钟就可能永久损坏.\n只在没有安装水位探头, 并且有人看守时才这样做. 重启设备后保护会自动恢复.',
+      '仍要关闭');
+    if (!yes) return false;
+  }
+  await submit('/api/water/protection', enabled ? { enabled: true } : { enabled: false, confirm: true },
+    enabled ? '缺水保护已启用' : '缺水保护已关闭');
+  return true;
+}
+
+function bindGlobal() {
+  $('homeAllOff').addEventListener('click', () => submit('/api/channels/all', { on: false }, '已全部关闭'));
+  $('allOff').addEventListener('click', () => submit('/api/channels/all', { on: false }, '已全部关闭'));
+  $('allOn').addEventListener('click', () => submit('/api/channels/all', { on: true }, '已全部开启'));
+  $('bnGuardBtn').addEventListener('click', () => setGuard(true));
+  $('guardSw').addEventListener('change', async () => {
+    locks.add('guard');
+    await setGuard($('guardSw').checked);
+    locks.delete('guard');
+    render();
+  });
+
+  $('keyOk').addEventListener('click', () => {
+    const v = $('keyInput').value.trim();
+    if (v) closeKeyModal(v);
+  });
+  $('keyCancel').addEventListener('click', () => closeKeyModal(null));
+  $('keyInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('keyOk').click();
+  });
+  $('keyForget').addEventListener('click', () => {
+    storeKey('');
+    toast('已忘记口令');
+    render();
+  });
+
+  $('modalOk').addEventListener('click', () => closeModal(true));
+  $('modalCancel').addEventListener('click', () => closeModal(false));
+  $('modal').addEventListener('click', (e) => { if (e.target === $('modal')) closeModal(false); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('modal').hidden) closeModal(false);
+    if (e.key === 'Escape' && !$('keyModal').hidden) closeKeyModal(null);
+  });
+}
+
+// ---- 灯光 ------------------------------------------------------------------
+
+function bindLed() {
+  const sendColor = async (hex) => {
+    if (st && hex.toUpperCase() !== st.led.color.toUpperCase()) {
+      await submit('/api/led', { color: hex.toUpperCase() });
+    }
+    locks.delete('ledColor');
+    render();
+  };
+  const picker = $('ledPicker'), hex = $('ledHex');
+  const rgb = [$('ledR'), $('ledG'), $('ledB')];
+
+  picker.addEventListener('input', () => {
+    locks.add('ledColor');
+    hex.value = picker.value.toUpperCase();
+    hexToRgb(picker.value).forEach((v, i) => { rgb[i].value = v; });
+    $('lSwatch').style.background = picker.value;
+  });
+  picker.addEventListener('change', () => sendColor(picker.value));
+
+  hex.addEventListener('focus', () => locks.add('ledColor'));
+  hex.addEventListener('keydown', (e) => { if (e.key === 'Enter') hex.blur(); });
+  hex.addEventListener('blur', () => {
+    let v = hex.value.trim();
+    if (v && v[0] !== '#') v = '#' + v;
+    if (!/^#[0-9a-fA-F]{6}$/.test(v)) {
+      if (v) toast('颜色应为 #RRGGBB, 例如 #20A0FF', true);
+      locks.delete('ledColor');
+      render();
+      return;
+    }
+    sendColor(v);
+  });
+
+  rgb.forEach((input) => {
+    input.addEventListener('focus', () => locks.add('ledColor'));
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+    input.addEventListener('blur', () => {
+      // 焦点在三个框之间移动时不提交, 全部离开后一起提交.
+      setTimeout(() => {
+        if (rgb.includes(document.activeElement)) return;
+        const vals = rgb.map((x) => Number(x.value));
+        if (rgb.some((x) => x.value === '') || vals.some((v) => !Number.isInteger(v) || v < 0 || v > 255)) {
+          toast('RGB 每项应为 0 ~ 255 的整数', true);
+          locks.delete('ledColor');
+          render();
+          return;
+        }
+        sendColor(rgbToHex(vals[0], vals[1], vals[2]));
+      }, 0);
+    });
+  });
+
+  const bright = $('ledBright');
+  bright.addEventListener('input', () => {
+    locks.add('ledBright');
+    $('lBrightVal').textContent = bright.value + ' %';
+  });
+  bright.addEventListener('change', async () => {
+    // 网页用百分比, 固件用 0~255.
+    const raw = Math.round(Number(bright.value) * st.led.brightness_max / 100);
+    if (raw !== st.led.brightness) await submit('/api/led', { brightness: raw });
+    locks.delete('ledBright');
+    render();
+  });
+}
+
+// ---- 网络 ------------------------------------------------------------------
+
+function renderScan(data) {
+  const list = $('scanList');
+  list.textContent = '';
+  if (data.state === 'scanning') {
+    list.append(el('p', 'note', '正在扫描…'));
+    return;
+  }
+  if (data.state === 'failed') {
+    list.append(el('p', 'note', '扫描失败, 请稍后再试.'));
+    return;
+  }
+  if (!data.results.length) {
+    list.append(el('p', 'note', '没有找到 WiFi. 隐藏的 WiFi 请直接输入名称.'));
+    return;
+  }
+  data.results.forEach((ap) => {
+    const item = el('button', 'scan-item');
+    item.type = 'button';
+    const bars = el('span', 'bars');
+    const q = rssiQuality(ap.rssi);
+    for (let i = 0; i < 4; i++) bars.append(el('i', i < q.bars ? 'on' : ''));
+    bars.title = ap.rssi + ' dBm';
+    const meta = el('span', 'scan-meta', ap.auth + ' · ' + ap.rssi + ' dBm');
+    if (ap.secure) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+      svg.setAttribute('class', 'ico');
+      use.setAttribute('href', '#i-lock');
+      svg.append(use);
+      meta.prepend(svg);
+    }
+    item.append(bars, el('span', 'scan-name', ap.ssid), meta);
+    item.addEventListener('click', () => {
+      list.querySelectorAll('.scan-item').forEach((x) => x.classList.remove('active'));
+      item.classList.add('active');
+      $('wSsid').value = ap.ssid;
+      $('wPass').value = '';
+      if (ap.secure) $('wPass').focus();
+    });
+    list.append(item);
+  });
+}
+
+async function pollScan(deadline) {
+  clearTimeout(scanTimer);
+  let data;
+  try {
+    data = await api('GET', '/api/wifi/scan/results');
+  } catch (e) {
+    data = { state: 'scanning', results: [] };
+  }
+  if (data.state === 'scanning' && Date.now() < deadline) {
+    renderScan(data);
+    scanTimer = setTimeout(() => pollScan(deadline), 1000);
+    return;
+  }
+  if (data.state === 'scanning') data = { state: 'failed', results: [] };
+  renderScan(data);
+  $('scanBtn').disabled = false;
+}
+
+function bindNet() {
+  $('scanBtn').addEventListener('click', async () => {
+    $('scanBtn').disabled = true;
+    renderScan({ state: 'scanning', results: [] });
+    try {
+      await api('POST', '/api/wifi/scan', {});
+      pollScan(Date.now() + 20000);
+    } catch (e) {
+      toast(e.message, true);
+      renderScan({ state: 'failed', results: [] });
+      $('scanBtn').disabled = false;
+    }
+  });
+
+  $('wPassShow').addEventListener('click', () => {
+    const show = $('wPass').type === 'password';
+    $('wPass').type = show ? 'text' : 'password';
+    $('wPassShow').textContent = show ? '隐藏' : '显示';
+  });
+
+  $('wConnect').addEventListener('click', async () => {
+    const ssid = $('wSsid').value;
+    const pass = $('wPass').value;
+    const ssidLen = utf8Length(ssid);
+    if (ssidLen < 1 || ssidLen > 32) {
+      toast('请输入 WiFi 名称 (最长 32 字节)', true);
+      return;
+    }
+    const hexKey = /^[0-9a-fA-F]{64}$/.test(pass);
+    if (pass.length !== 0 && !hexKey && (pass.length < 8 || pass.length > 63)) {
+      toast('密码应为 8 ~ 63 个字符; 没有密码的 WiFi 请留空', true);
+      return;
+    }
+    $('wConnect').disabled = true;
+    const ok = await submit('/api/wifi/connect', { ssid, password: pass }, '已开始连接');
+    $('wConnect').disabled = false;
+    if (ok) {
+      $('wPass').value = '';
+      $('wPass').type = 'password';
+      $('wPassShow').textContent = '显示';
+    }
+  });
+
+  $('wClear').addEventListener('click', async () => {
+    const yes = await confirmDialog('清除已保存的 WiFi?',
+      '设备会断开路由器并回到热点配网模式, 需要连接热点 ' + (st ? st.wifi.ap_ssid : '') +
+      ' 才能继续访问.\n雾化参数和灯光设置不受影响.', '清除');
+    if (yes) submit('/api/wifi/clear', { confirm: true }, '已清除 WiFi');
+  });
+}
+
+// ---- 页面切换和主题 --------------------------------------------------------
+
+const PAGES = ['home', 'mist', 'light', 'net'];
+function showPage() {
+  const name = PAGES.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home';
+  PAGES.forEach((p) => { $('page-' + p).hidden = p !== name; });
+  $('statusbar').hidden = name === 'home';      // 总览页自己有水位和网络的大字
+  document.querySelectorAll('#tabs a').forEach((a) => {
+    a.classList.toggle('active', a.dataset.page === name);
+  });
+  window.scrollTo(0, 0);
+}
+
+const THEMES = ['auto', 'light', 'dark'];
+const THEME_TEXT = { auto: '跟随系统', light: '浅色', dark: '深色' };
+function readTheme() {
+  try {
+    const t = localStorage.getItem('theme');
+    return THEMES.includes(t) ? t : 'auto';
+  } catch (e) {
+    return 'auto';
+  }
+}
+function applyTheme(theme) {
+  if (theme === 'auto') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', theme);
+  $('themeBtn').title = '主题: ' + THEME_TEXT[theme];
+  $('themeBtn').setAttribute('aria-label', '切换主题, 当前' + THEME_TEXT[theme]);
+}
+function bindTheme() {
+  let theme = readTheme();
+  applyTheme(theme);
+  $('themeBtn').addEventListener('click', () => {
+    theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+    try { localStorage.setItem('theme', theme); } catch (e) { /* 无痕模式: 只在本次生效 */ }
+    applyTheme(theme);
+    toast('主题: ' + THEME_TEXT[theme]);
+  });
+}
+
+// ---- 启动 ------------------------------------------------------------------
+
+bindTheme();
+bindGlobal();
+bindLed();
+bindNet();
+window.addEventListener('hashchange', showPage);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshNow(); });
+showPage();
+poll();
+loadSystem();
+setInterval(() => { if (!document.hidden) loadSystem(); }, 15000);
+setInterval(() => { if (!online) setOnline(false); }, 1000);

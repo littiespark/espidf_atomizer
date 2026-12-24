@@ -1,0 +1,6 @@
+# 组件仓库 (components.espressif.com) 的依赖. 首次构建时自动下载到 managed_components/.
+dependencies:
+  # 本工程按 ESP-IDF 6.0.2 编写. 6.0 起 IDF 不再自带 cJSON 和 mDNS.
+  idf: ">=6.0.2,<6.1"
+  espressif/mdns: "1.16.1"
+  espressif/cjson: "1.7.19~2"

@@ -5,7 +5,7 @@
 
 #define BOARD_CH_COUNT          4
 // 依次接驱动板 J8 的 3/4/5/6 脚 (CH1_PWM..CH4_PWM). 高电平 MOS 导通.
-#define BOARD_PWM_GPIOS         { 4, 5, 6, 7 }
+#define BOARD_PWM_GPIOS         { 14, 13, 12, 11 }
 
 // 接驱动板 J4 的 1 脚 (WATER_OK). LMV331 开漏输出, 用 ESP32 内部上拉到 3.3 V.
 // 低 = 缺水或探头开路; 高 = 有水 (J4 没接线时也读到高).
@@ -28,3 +28,9 @@
 #define BOARD_MAX_FREQ_HZ       200000
 #define BOARD_MIN_DUTY_PCT      5
 #define BOARD_MAX_DUTY_PCT      50
+
+// 功率调节: 高频 PWM 不变, 再按下面的周期间歇输出 (功率 75% = 输出 75 ms, 停 25 ms).
+// 100 ms 是初始设计值, 未经硬件验证. 四路的输出窗口依次错开 周期/通道数.
+#define BOARD_BURST_PERIOD_MS   100
+// 同时打开多路时, 每路依次延后这么久再开始输出, 减小 5 V 的启动冲击.
+#define BOARD_START_STAGGER_MS  50

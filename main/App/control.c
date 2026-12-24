@@ -1,0 +1,382 @@
+#include "control.h"
+
+#include "atomizer.h"
+#include "esp_check.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "water.h"
+
+static const char *TAG = "control";
+
+#define TICK_MS         1       // 间歇调制的时间分辨率: 功率 1% = 周期的 1/100
+#define WATER_POLL_MS   20
+#define TASK_STACK      4096
+// 高于网页, 串口, 保存任务, 低于 esp_timer 和 WiFi 驱动.
+#define TASK_PRIORITY   20
+
+// 1 ms 的节拍靠系统节拍实现. 带着旧的 sdkconfig (100 Hz) 构建时在这里报错, 而不是悄悄变成 10 ms.
+_Static_assert(CONFIG_FREERTOS_HZ == 1000, "control.c needs CONFIG_FREERTOS_HZ=1000");
+
+typedef struct {
+    control_params_t params;
+    bool on;                // 用户要求开启
+    bool gate;              // 已经放开 PWM 输出
+    int64_t start_us;       // 这个时刻之后才允许输出 (全部开启时错开)
+    int64_t deadline_us;    // 定时到期时刻; 0 = 不定时
+    control_stop_t reason;
+} channel_t;
+
+static channel_t s_ch[BOARD_CH_COUNT];
+static SemaphoreHandle_t s_lock;
+static uint32_t s_generation;
+static uint32_t s_trip_count;
+static int64_t s_last_trip_ms = -1;
+
+static bool valid_ch(int ch)
+{
+    return ch >= 0 && ch < BOARD_CH_COUNT;
+}
+
+static void lock(void)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+}
+
+static void unlock(void)
+{
+    xSemaphoreGive(s_lock);
+}
+
+static bool blocked(void)
+{
+    return water_guard() && !water_ok();
+}
+
+void control_default_params(control_params_t *p)
+{
+    p->freq_hz = BOARD_DEFAULT_FREQ_HZ;
+    p->duty_pct = BOARD_DEFAULT_DUTY_PCT;
+    p->power_pct = CONTROL_POWER_MAX_PCT;
+    p->timer_min = 0;
+}
+
+bool control_params_valid(const control_params_t *p)
+{
+    return p->freq_hz >= BOARD_MIN_FREQ_HZ && p->freq_hz <= BOARD_MAX_FREQ_HZ &&
+           p->duty_pct >= BOARD_MIN_DUTY_PCT && p->duty_pct <= BOARD_MAX_DUTY_PCT &&
+           p->power_pct <= CONTROL_POWER_MAX_PCT && p->timer_min <= CONTROL_TIMER_MAX_MIN;
+}
+
+const char *control_stop_name(control_stop_t reason)
+{
+    switch (reason) {
+    case CONTROL_STOP_USER:  return "user";
+    case CONTROL_STOP_TIMER: return "timer";
+    case CONTROL_STOP_WATER: return "water";
+    case CONTROL_STOP_FAULT: return "fault";
+    default:                 return "none";
+    }
+}
+
+// 先关 PWM, 再改状态. 关闭失败时 gate 保持为 true, tick() 每个节拍都会再关一次.
+static void stop_locked(int ch, control_stop_t reason)
+{
+    channel_t *c = &s_ch[ch];
+    if (atomizer_set_on(ch, false) == ESP_OK) {
+        c->gate = false;
+    }
+    c->on = false;
+    c->deadline_us = 0;
+    c->reason = reason;
+}
+
+static int64_t deadline_from(int64_t start_us, uint32_t timer_min)
+{
+    return timer_min ? start_us + (int64_t)timer_min * 60 * 1000000 : 0;
+}
+
+static void start_locked(int ch, int64_t start_us)
+{
+    channel_t *c = &s_ch[ch];
+    c->on = true;
+    c->reason = CONTROL_STOP_NONE;
+    c->start_us = start_us;
+    c->deadline_us = deadline_from(start_us, c->params.timer_min);
+}
+
+// 间歇调制: 一个周期内前 power% 的时间输出. 各路的窗口错开 周期/通道数.
+static bool burst_window(int ch, uint32_t power_pct, int64_t now_us)
+{
+    if (power_pct == 0) {
+        return false;
+    }
+    if (power_pct >= CONTROL_POWER_MAX_PCT) {
+        return true;
+    }
+    const int64_t period_us = (int64_t)BOARD_BURST_PERIOD_MS * 1000;
+    const int64_t offset_us = period_us / BOARD_CH_COUNT * ch;
+    const int64_t phase_us = (now_us + period_us - offset_us) % period_us;
+    return phase_us < period_us * power_pct / CONTROL_POWER_MAX_PCT;
+}
+
+// 每 TICK_MS 执行一次. 顺序: 缺水 > 定时 > 间歇调制.
+static void tick(void)
+{
+    static int water_ms;
+    if ((water_ms += TICK_MS) >= WATER_POLL_MS) {
+        water_ms = 0;
+        water_poll(WATER_POLL_MS);      // 缺水时这里已经在驱动层关闭四路并禁止输出
+    }
+
+    lock();
+    const int64_t now_us = esp_timer_get_time();
+    if (blocked()) {
+        bool tripped = false;
+        for (int i = 0; i < BOARD_CH_COUNT; i++) {
+            if (s_ch[i].on) {
+                stop_locked(i, CONTROL_STOP_WATER);
+                tripped = true;
+            }
+        }
+        if (tripped) {
+            s_trip_count++;
+            s_last_trip_ms = now_us / 1000;
+        }
+    }
+    for (int i = 0; i < BOARD_CH_COUNT; i++) {
+        channel_t *c = &s_ch[i];
+        if (c->on && c->deadline_us && now_us >= c->deadline_us) {
+            stop_locked(i, CONTROL_STOP_TIMER);
+            ESP_LOGI(TAG, "P%d 定时结束", i + 1);
+        }
+        const bool want = c->on && now_us >= c->start_us &&
+                          burst_window(i, c->params.power_pct, now_us);
+        if (want == c->gate) {
+            continue;
+        }
+        const esp_err_t err = atomizer_set_on(i, want);
+        if (err == ESP_OK) {
+            c->gate = want;
+        } else if (!want) {
+            // gate 保持为 true: 下一个节拍还会再关. 日志每秒最多一条.
+            static int64_t last_log_us;
+            if (now_us - last_log_us >= 1000000) {
+                last_log_us = now_us;
+                ESP_LOGE(TAG, "P%d 关闭失败: %s, 正在重试", i + 1, esp_err_to_name(err));
+            }
+        } else if (err != ESP_ERR_INVALID_STATE) {
+            stop_locked(i, CONTROL_STOP_FAULT);
+            ESP_LOGE(TAG, "P%d 打开失败: %s", i + 1, esp_err_to_name(err));
+        }
+        // ESP_ERR_INVALID_STATE: 驱动层还在禁止输出 (刚关闭缺水保护, 水位轮询还没放行), 下个节拍再试.
+    }
+    unlock();
+}
+
+static void control_task(void *arg)
+{
+    TickType_t step = pdMS_TO_TICKS(TICK_MS);
+    if (step == 0) {
+        step = 1;
+    }
+    while (true) {
+        tick();
+        vTaskDelay(step);
+    }
+}
+
+esp_err_t control_init(const control_params_t params[BOARD_CH_COUNT])
+{
+    s_lock = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "mutex");
+    for (int i = 0; i < BOARD_CH_COUNT; i++) {
+        channel_t *c = &s_ch[i];
+        c->params = params[i];
+        if (!control_params_valid(&c->params)) {
+            control_default_params(&c->params);
+        }
+        ESP_RETURN_ON_ERROR(atomizer_set_on(i, false), TAG, "P%d off", i + 1);
+        ESP_RETURN_ON_ERROR(atomizer_set_freq(i, c->params.freq_hz), TAG, "P%d freq", i + 1);
+        ESP_RETURN_ON_ERROR(atomizer_set_duty(i, c->params.duty_pct), TAG, "P%d duty", i + 1);
+    }
+    return ESP_OK;
+}
+
+esp_err_t control_start(void)
+{
+    // 固定在 1 号核: WiFi 协议栈在 0 号核.
+    const BaseType_t ok = xTaskCreatePinnedToCore(control_task, "control", TASK_STACK, NULL,
+                                                  TASK_PRIORITY, NULL, 1);
+    return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+esp_err_t control_set_on(int ch, bool on)
+{
+    if (!valid_ch(ch)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = ESP_OK;
+    lock();
+    if (!on) {
+        stop_locked(ch, CONTROL_STOP_USER);
+    } else if (blocked()) {
+        err = ESP_ERR_INVALID_STATE;
+    } else if (!s_ch[ch].on) {
+        start_locked(ch, esp_timer_get_time());
+    }
+    unlock();
+    return err;
+}
+
+esp_err_t control_all_on(void)
+{
+    esp_err_t err = ESP_OK;
+    lock();
+    if (blocked()) {
+        err = ESP_ERR_INVALID_STATE;
+    } else {
+        const int64_t now_us = esp_timer_get_time();
+        int order = 0;
+        for (int i = 0; i < BOARD_CH_COUNT; i++) {
+            if (!s_ch[i].on) {
+                start_locked(i, now_us + (int64_t)BOARD_START_STAGGER_MS * 1000 * order++);
+            }
+        }
+    }
+    unlock();
+    return err;
+}
+
+void control_all_off(void)
+{
+    lock();
+    for (int i = 0; i < BOARD_CH_COUNT; i++) {
+        stop_locked(i, CONTROL_STOP_USER);
+    }
+    unlock();
+}
+
+bool control_any_on(void)
+{
+    bool any = false;
+    lock();
+    for (int i = 0; i < BOARD_CH_COUNT; i++) {
+        any |= s_ch[i].on;
+    }
+    unlock();
+    return any;
+}
+
+esp_err_t control_set_freq(int ch, uint32_t freq_hz)
+{
+    if (!valid_ch(ch) || freq_hz < BOARD_MIN_FREQ_HZ || freq_hz > BOARD_MAX_FREQ_HZ) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    lock();
+    const esp_err_t err = atomizer_set_freq(ch, freq_hz);
+    if (err == ESP_OK && s_ch[ch].params.freq_hz != freq_hz) {
+        s_ch[ch].params.freq_hz = freq_hz;
+        s_generation++;
+    }
+    unlock();
+    return err;
+}
+
+esp_err_t control_set_duty(int ch, uint32_t duty_pct)
+{
+    if (!valid_ch(ch) || duty_pct < BOARD_MIN_DUTY_PCT || duty_pct > BOARD_MAX_DUTY_PCT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    lock();
+    const esp_err_t err = atomizer_set_duty(ch, duty_pct);
+    if (err == ESP_OK && s_ch[ch].params.duty_pct != duty_pct) {
+        s_ch[ch].params.duty_pct = duty_pct;
+        s_generation++;
+    }
+    unlock();
+    return err;
+}
+
+esp_err_t control_set_power(int ch, uint32_t power_pct)
+{
+    if (!valid_ch(ch) || power_pct > CONTROL_POWER_MAX_PCT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    lock();
+    if (s_ch[ch].params.power_pct != power_pct) {
+        s_ch[ch].params.power_pct = power_pct;
+        s_generation++;
+    }
+    unlock();
+    return ESP_OK;
+}
+
+esp_err_t control_set_timer(int ch, uint32_t timer_min)
+{
+    if (!valid_ch(ch) || timer_min > CONTROL_TIMER_MAX_MIN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    lock();
+    channel_t *c = &s_ch[ch];
+    if (c->params.timer_min != timer_min) {
+        c->params.timer_min = timer_min;
+        s_generation++;
+        if (c->on) {
+            c->deadline_us = deadline_from(esp_timer_get_time(), timer_min);
+        }
+    }
+    unlock();
+    return ESP_OK;
+}
+
+void control_set_guard(bool enable)
+{
+    // 重新启用且此时缺水: 控制任务在下一个节拍 (1 ms 内) 停掉四路.
+    water_set_guard(enable);
+    ESP_LOGW(TAG, "缺水保护: %s", enable ? "开" : "关");
+}
+
+void control_get_status(control_status_t *out)
+{
+    lock();
+    const int64_t now_us = esp_timer_get_time();
+    for (int i = 0; i < BOARD_CH_COUNT; i++) {
+        const channel_t *c = &s_ch[i];
+        control_channel_t *o = &out->ch[i];
+        o->on = c->on;
+        o->output = c->gate;
+        o->params = c->params;
+        o->freq_actual_hz = atomizer_get(i).freq_hz;
+        o->stop_reason = c->reason;
+        o->remaining_s = 0;
+        if (c->on && c->deadline_us > now_us) {
+            o->remaining_s = (uint32_t)((c->deadline_us - now_us + 999999) / 1000000);
+        }
+    }
+    out->water_ok = water_ok();
+    out->guard = water_guard();
+    out->blocked = out->guard && !out->water_ok;
+    out->trip_count = s_trip_count;
+    out->last_trip_ms = s_last_trip_ms;
+    unlock();
+}
+
+void control_get_params(control_params_t out[BOARD_CH_COUNT])
+{
+    lock();
+    for (int i = 0; i < BOARD_CH_COUNT; i++) {
+        out[i] = s_ch[i].params;
+    }
+    unlock();
+}
+
+uint32_t control_params_generation(void)
+{
+    lock();
+    const uint32_t generation = s_generation;
+    unlock();
+    return generation;
+}

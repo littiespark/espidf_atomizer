@@ -5,16 +5,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "atomizer.h"
+#include "auth.h"
 #include "board.h"
+#include "control.h"
 #include "esp_check.h"
 #include "esp_console.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "led.h"
-#include "water.h"
+#include "settings_store.h"
+#include "wifi_manager.h"
 
 static const char *TAG = "cmd";
+
+// 串口和网页都通过 control.h 操作, 两边看到的是同一份状态.
 
 // "1".."4" 或 "all" -> [first, last]
 static bool parse_channels(const char *s, int *first, int *last)
@@ -44,42 +46,65 @@ static bool parse_number(const char *s, uint32_t *value)
     return true;
 }
 
-static void print_channel(int ch)
+static const char *stop_text(control_stop_t reason)
 {
-    atomizer_state_t st = atomizer_get(ch);
-    printf("CH%d  %s  %" PRIu32 " Hz  %" PRIu32 "%%\n", ch + 1, st.on ? "开" : "关",
-           st.freq_hz, st.duty_pct);
+    switch (reason) {
+    case CONTROL_STOP_USER:  return "手动关闭";
+    case CONTROL_STOP_TIMER: return "定时结束";
+    case CONTROL_STOP_WATER: return "缺水停机";
+    case CONTROL_STOP_FAULT: return "驱动错误";
+    default:                 return "-";
+    }
+}
+
+static void print_channel(const control_status_t *st, int ch)
+{
+    const control_channel_t *c = &st->ch[ch];
+    printf("CH%d  %s  %" PRIu32 " Hz  %" PRIu32 "%%  功率 %" PRIu32 "%%  定时 %" PRIu32 " 分",
+           ch + 1, c->on ? "开" : "关", c->freq_actual_hz, c->params.duty_pct,
+           c->params.power_pct, c->params.timer_min);
+    if (c->on && c->remaining_s) {
+        printf("  剩余 %" PRIu32 " 秒", c->remaining_s);
+    }
+    if (!c->on && c->stop_reason != CONTROL_STOP_NONE) {
+        printf("  (%s)", stop_text(c->stop_reason));
+    }
+    printf("\n");
+}
+
+static void print_channels(int first, int last)
+{
+    control_status_t st;
+    control_get_status(&st);
+    for (int ch = first; ch <= last; ch++) {
+        print_channel(&st, ch);
+    }
 }
 
 static esp_err_t turn_on(int first, int last)
 {
-    for (int ch = first; ch <= last; ch++) {
-        if (ch > first) {
-            vTaskDelay(pdMS_TO_TICKS(50));
-        }
-        esp_err_t err = atomizer_set_on(ch, true);
-        if (err == ESP_ERR_INVALID_STATE) {
-            printf("缺水或探头开路, 没有打开. 没装探头时可用 guard off 关闭保护\n");
-        }
-        if (err != ESP_OK) {
-            return err;
-        }
+    const esp_err_t err = first == last ? control_set_on(first, true) : control_all_on();
+    if (err == ESP_ERR_INVALID_STATE) {
+        printf("缺水或探头开路, 没有打开. 没装探头时可用 guard off 关闭保护\n");
     }
-    return ESP_OK;
+    return err;
 }
 
+// 四路依次打开, 每路间隔 BOARD_START_STAGGER_MS (由控制层错开, 不阻塞调用者).
 esp_err_t commands_all_on(void)
 {
-    return turn_on(0, BOARD_CH_COUNT - 1);
+    return control_all_on();
 }
 
 static int cmd_status(int argc, char **argv)
 {
+    control_status_t st;
+    control_get_status(&st);
     for (int ch = 0; ch < BOARD_CH_COUNT; ch++) {
-        print_channel(ch);
+        print_channel(&st, ch);
     }
-    printf("水位: %s, 缺水保护: %s\n", water_ok() ? "有水" : "缺水或探头开路",
-           water_guard() ? "开" : "关");
+    printf("水位: %s, 缺水保护: %s, 参数保存: %s\n", st.water_ok ? "有水" : "缺水或探头开路",
+           st.guard ? "开" : "关", settings_state_name(settings_state()));
     return 0;
 }
 
@@ -101,7 +126,7 @@ static int cmd_off(int argc, char **argv)
         return 1;
     }
     for (int ch = first; ch <= last; ch++) {
-        ESP_ERROR_CHECK(atomizer_set_on(ch, false));
+        control_set_on(ch, false);
     }
     return 0;
 }
@@ -119,8 +144,8 @@ static int set_param(int argc, char **argv, esp_err_t (*set)(int, uint32_t), con
             printf("设置失败, 检查范围: %s\n", usage);
             return 1;
         }
-        print_channel(ch);
     }
+    print_channels(first, last);
     return 0;
 }
 
@@ -129,27 +154,41 @@ static int set_param(int argc, char **argv, esp_err_t (*set)(int, uint32_t), con
 
 static int cmd_freq(int argc, char **argv)
 {
-    return set_param(argc, argv, atomizer_set_freq,
+    return set_param(argc, argv, control_set_freq,
                      "freq <1-4|all> <" STR(BOARD_MIN_FREQ_HZ) "-" STR(BOARD_MAX_FREQ_HZ) " Hz>");
 }
 
 static int cmd_duty(int argc, char **argv)
 {
-    return set_param(argc, argv, atomizer_set_duty,
+    return set_param(argc, argv, control_set_duty,
                      "duty <1-4|all> <" STR(BOARD_MIN_DUTY_PCT) "-" STR(BOARD_MAX_DUTY_PCT) " %>");
+}
+
+static int cmd_power(int argc, char **argv)
+{
+    return set_param(argc, argv, control_set_power,
+                     "power <1-4|all> <0-" STR(CONTROL_POWER_MAX_PCT) " %>");
+}
+
+static int cmd_timer(int argc, char **argv)
+{
+    return set_param(argc, argv, control_set_timer,
+                     "timer <1-4|all> <0-" STR(CONTROL_TIMER_MAX_MIN) " 分钟, 0 = 不定时>");
 }
 
 static int cmd_guard(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "on") == 0) {
-        water_set_guard(true);
+        control_set_guard(true);
     } else if (argc == 2 && strcmp(argv[1], "off") == 0) {
-        water_set_guard(false);
+        control_set_guard(false);
     } else {
         printf("用法: guard <on|off>\n");
         return 1;
     }
-    printf("缺水保护: %s\n", water_guard() ? "开" : "关, 干烧可能损坏雾化片");
+    control_status_t st;
+    control_get_status(&st);
+    printf("缺水保护: %s\n", st.guard ? "开" : "关, 干烧可能损坏雾化片. 重启后恢复为开");
     return 0;
 }
 
@@ -190,6 +229,67 @@ static int cmd_led(int argc, char **argv)
     return 0;
 }
 
+static int cmd_wifi(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "clear") == 0) {
+        if (wifi_mgr_clear() != ESP_OK) {
+            printf("WiFi 未启动或正忙\n");
+            return 1;
+        }
+        printf("已清除保存的 WiFi, 进入热点配网\n");
+        return 0;
+    }
+    if (argc != 1) {
+        printf("用法: wifi | wifi clear\n");
+        return 1;
+    }
+    wifi_mgr_status_t st;
+    wifi_mgr_get_status(&st);
+    if (!st.started) {
+        printf("WiFi 未启动\n");
+        return 0;
+    }
+    printf("模式 %s\n", st.mode);
+    if (st.sta_configured) {
+        printf("路由器 %s: %s", st.sta_ssid, st.sta_connected ? "已连接" : "未连接");
+        if (st.sta_connected) {
+            printf(", http://%s 或 http://wuhuaqi.local, 信号 %d dBm", st.sta_ip, st.rssi);
+        }
+        printf("\n");
+    } else {
+        printf("没有保存的路由器\n");
+    }
+    // 热点密码只在这里显示: 要拿到它必须接上本机串口.
+    char pass[WIFI_MGR_AP_PASS_LEN + 1];
+    wifi_mgr_get_ap_password(pass, sizeof(pass));
+    printf("热点 %s (%s), 密码 %s, http://wuhuaqi.com 或 http://%s\n", st.ap_ssid,
+           st.ap_on ? "已开启" : "已关闭", pass, st.ap_ip);
+    memset(pass, 0, sizeof(pass));
+    return 0;
+}
+
+// 管理口令只在这里显示: 要拿到它必须接上本机串口.
+static int cmd_admin(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "new") == 0) {
+        if (auth_regenerate() != ESP_OK) {
+            printf("新口令已生效, 但保存失败, 重启后会再换一个\n");
+        }
+    } else if (argc != 1) {
+        printf("用法: admin | admin new\n");
+        return 1;
+    }
+    char key[AUTH_KEY_LEN + 1];
+    auth_get_key(key, sizeof(key));
+    if (key[0] == '\0') {
+        printf("网页服务没有启动, 没有管理口令\n");
+        return 1;
+    }
+    printf("网页管理口令: %s\n经路由器访问网页时, 第一次修改设置要输入它. 从本机热点访问不需要.\n", key);
+    memset(key, 0, sizeof(key));
+    return 0;
+}
+
 esp_err_t commands_start(void)
 {
     esp_console_repl_t *repl = NULL;
@@ -204,8 +304,12 @@ esp_err_t commands_start(void)
         { .command = "off", .help = "关闭雾化: off <1-4|all>", .func = cmd_off },
         { .command = "freq", .help = "设置频率 (Hz): freq <1-4|all> <Hz>", .func = cmd_freq },
         { .command = "duty", .help = "设置占空比 (%): duty <1-4|all> <百分比>", .func = cmd_duty },
+        { .command = "power", .help = "设置功率 (%): power <1-4|all> <0-100>", .func = cmd_power },
+        { .command = "timer", .help = "定时关闭 (分钟): timer <1-4|all> <0-1440>", .func = cmd_timer },
         { .command = "guard", .help = "缺水保护: guard <on|off>", .func = cmd_guard },
         { .command = "led", .help = "灯光: led <名字> | led color <RRGGBB> | led bright <0-255>", .func = cmd_led },
+        { .command = "wifi", .help = "网络状态和热点密码: wifi | wifi clear", .func = cmd_wifi },
+        { .command = "admin", .help = "网页管理口令: admin | admin new (换新口令)", .func = cmd_admin },
     };
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
         ESP_RETURN_ON_ERROR(esp_console_cmd_register(&cmds[i]), TAG, "register");

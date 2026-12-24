@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "atomizer.h"
+#include "control.h"
 #include "board.h"
 #include "driver/rmt_tx.h"
 #include "esp_check.h"
@@ -181,7 +181,7 @@ static rgb_t render(const led_config_t *cfg, uint32_t ms)
 
     switch (cfg->mode) {
     case LED_STATUS:
-        return atomizer_any_on() ? from_hex(0x0000FF)
+        return control_any_on() ? from_hex(0x0000FF)
                : water_guard()   ? from_hex(0x00FF00)
                                  : from_hex(0xFFFF00);
     case LED_SOLID:
