@@ -10,5 +10,6 @@
       "--background-index",
       "--query-driver=**",
       "--compile-commands-dir=d:\\ESP32Code\\espidf_atomizer\\build"
-    ]
+    ],
+    "idf.currentSetup": "D:\\ESP32Code\\.espressif\\v6.0.2\\esp-idf"
 }
