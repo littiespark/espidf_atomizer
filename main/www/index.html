@@ -46,6 +46,7 @@
     <a href="#mist" data-page="mist">雾化控制</a>
     <a href="#light" data-page="light">灯光设置</a>
     <a href="#net" data-page="net">网络管理</a>
+    <a href="#ota" data-page="ota">固件升级</a>
   </nav>
   <div class="statusbar" id="statusbar" hidden>
     <span class="state" id="sbWater"><svg class="ico"><use href="#i-drop"/></svg><span>水位 —</span></span>
@@ -146,15 +147,12 @@
           </dl>
           <dl class="kv">
             <dt>芯片型号</dt><dd id="sChip">—</dd>
-            <dt>固件版本</dt><dd id="sFw">—</dd>
-            <dt>ESP-IDF</dt><dd id="sIdf">—</dd>
             <dt>运行时间</dt><dd id="sUp">—</dd>
             <dt>Flash 容量</dt><dd id="sFlash">—</dd>
             <dt>PSRAM 容量</dt><dd id="sPsram">—</dd>
             <dt>剩余内部堆内存</dt><dd id="sHeap">—</dd>
             <dt>最低剩余堆内存</dt><dd id="sHeapMin">—</dd>
             <dt>剩余 PSRAM</dt><dd id="sPsramFree">—</dd>
-            <dt>固件 / 应用分区</dt><dd id="sApp">—</dd>
           </dl>
         </div>
       </article>
@@ -243,12 +241,12 @@
         <div class="scan-list" id="scanList"><p class="note">点"扫描"查找附近的 WiFi, 或者直接在下面输入名称.</p></div>
         <div class="field">
           <label for="wSsid">WiFi 名称</label>
-          <input class="input" type="text" id="wSsid" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <input class="input" type="text" id="wSsid" enterkeyhint="next" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
         </div>
         <div class="field">
           <label for="wPass">密码</label>
           <div class="pass">
-            <input class="input" type="password" id="wPass" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <input class="input" type="password" id="wPass" enterkeyhint="done" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
             <button class="btn btn-small" id="wPassShow" type="button">显示</button>
           </div>
         </div>
@@ -262,11 +260,31 @@
         <button class="btn" id="keyForget" type="button">让本浏览器忘记口令</button>
       </article>
       <article class="card">
-        <div class="card-head"><h2>固件升级</h2><span class="state" id="otaChip">—</span></div>
+        <div class="card-head"><h2>清除 WiFi</h2></div>
+        <p class="note">只删除保存的路由器名称和密码, 雾化参数和灯光设置不受影响. 清除后设备回到热点配网模式.</p>
+        <button class="btn btn-danger" id="wClear" type="button">清除已保存的 WiFi</button>
+      </article>
+    </div>
+  </section>
+
+  <!-- 页面五: 固件升级 -->
+  <section class="page" id="page-ota" hidden>
+    <div class="grid">
+      <article class="card">
+        <div class="card-head"><h2>固件信息</h2></div>
         <dl class="kv">
           <dt>当前版本</dt><dd id="otaVer">—</dd>
+          <dt>工程名</dt><dd id="otaProject">—</dd>
+          <dt>ESP-IDF 版本</dt><dd id="sIdf">—</dd>
           <dt>运行分区</dt><dd id="otaPart">—</dd>
+          <dt>固件大小</dt><dd id="otaSize">—</dd>
+          <dt>应用分区容量</dt><dd id="otaCap">—</dd>
         </dl>
+        <div class="bar"><i id="otaUsed"></i></div>
+        <p class="note" id="otaUsedText">分区占用未知</p>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>上传新固件</h2><span class="state" id="otaChip">—</span></div>
         <div class="field">
           <label for="otaFile">固件文件 (build 目录下的 espidf_atomizer.bin)</label>
           <input class="input file" type="file" id="otaFile" accept=".bin,application/octet-stream">
@@ -274,12 +292,8 @@
         <div class="bar" id="otaBar" hidden><i id="otaFill"></i></div>
         <button class="btn btn-primary btn-block" id="otaBtn" type="button" disabled>上传并升级</button>
         <div class="result" id="otaResult" hidden></div>
+        <p class="note">不要选 merged-binary.bin, 它只用于 USB 烧录.</p>
         <p class="note">升级时四路雾化会关闭, 设备自动重启, 约需半分钟. 雾化参数, 灯光和 WiFi 设置都保留. 升级过程中不要断电.</p>
-      </article>
-      <article class="card">
-        <div class="card-head"><h2>清除 WiFi</h2></div>
-        <p class="note">只删除保存的路由器名称和密码, 雾化参数和灯光设置不受影响. 清除后设备回到热点配网模式.</p>
-        <button class="btn btn-danger" id="wClear" type="button">清除已保存的 WiFi</button>
       </article>
     </div>
   </section>
@@ -302,7 +316,7 @@
     <h3 id="keyTitle">输入管理口令</h3>
     <p id="keyText">修改设置需要管理口令. 用串口命令 admin 查看, 共 10 个字符.</p>
     <div class="field">
-      <input class="input" type="password" id="keyInput" maxlength="10" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="管理口令">
+      <input class="input" type="password" id="keyInput" enterkeyhint="done" maxlength="10" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="管理口令">
     </div>
     <div class="modal-actions">
       <button class="btn" id="keyCancel" type="button">取消</button>

@@ -336,7 +336,7 @@ function bindPair(o) {
   o.range.addEventListener('change', () => commit(Number(o.range.value)));
   o.num.addEventListener('focus', () => locks.add(o.key));
   o.num.addEventListener('input', () => locks.add(o.key));
-  o.num.addEventListener('keydown', (e) => { if (e.key === 'Enter') o.num.blur(); });
+  enterConfirms(o.num, () => commitNum());     // blur 已经提交过时, 这次会因为锁或 busy 而跳过
   // 离开输入框或按回车时提交. 两个事件可能先后都来, 第二次因为锁已释放而跳过.
   const commitNum = () => {
     if (!locks.has(o.key) || o.busy) return;
@@ -345,6 +345,62 @@ function bindPair(o) {
   };
   o.num.addEventListener('blur', commitNum);
   o.num.addEventListener('change', commitNum);
+}
+
+// 触屏上的滑块: 只有明显横着拖才改数值. 上下划是滚动页面, 点一下也不改.
+// 手机上浏览器自带的滑块一碰就跳到手指的位置, 所以触屏时 (style.css 的 pointer: coarse)
+// 滑块本身不接收触摸, 由外面这一层处理. 数值按拖动的距离变化, 从哪里按下都不会跳.
+const DRAG_START_PX = 10;
+function touchRange(range) {
+  const wrap = el('div', 'range-wrap');
+  range.replaceWith(wrap);
+  wrap.append(range);
+  let g = null;                 // 当前手势
+  const set = (value) => {
+    const old = range.value;
+    range.value = value;        // 浏览器会按 min / max / step 取整
+    if (range.value !== old) range.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  wrap.addEventListener('pointerdown', (e) => {
+    if (e.target === range || !e.isPrimary || range.disabled || range.closest('.stale')) return;
+    g = { id: e.pointerId, x: e.clientX, y: e.clientY, from: Number(range.value), drag: false };
+  });
+  wrap.addEventListener('pointermove', (e) => {
+    if (!g || e.pointerId !== g.id) return;
+    if (!g.drag) {
+      const dx = Math.abs(e.clientX - g.x), dy = Math.abs(e.clientY - g.y);
+      if (dy >= DRAG_START_PX && dy >= dx) { g = null; return; }     // 是在滚动页面
+      if (dx < DRAG_START_PX || dx < dy * 1.5) return;
+      g.drag = true;
+      g.x = e.clientX;          // 从这里开始算距离, 数值不会突然跳一下
+      try { wrap.setPointerCapture(e.pointerId); } catch (err) { /* 手指已经离开 */ }
+    }
+    const min = Number(range.min), max = Number(range.max);
+    const width = Math.max(1, range.clientWidth - 26);                // 26 = 圆钮宽度
+    set(Math.min(max, Math.max(min, g.from + (e.clientX - g.x) / width * (max - min))));
+  });
+  const finish = (e, cancelled) => {
+    if (!g || e.pointerId !== g.id) return;
+    const done = g;
+    g = null;
+    if (!done.drag) return;
+    if (cancelled) set(done.from);          // 手势被系统打断: 恢复原值
+    range.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  wrap.addEventListener('pointerup', (e) => finish(e, false));
+  wrap.addEventListener('pointercancel', (e) => finish(e, true));
+}
+
+// 手机键盘右下角显示"完成"而不是"下一项", 按下就确认并收起键盘.
+// confirm: 直接提交, 不只依赖 blur 事件.
+function enterConfirms(input, confirm) {
+  input.enterKeyHint = 'done';
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    input.blur();
+    if (confirm) confirm();
+  });
 }
 
 // 一行: 左边名称, 右边可以直接输入的数值; 下面是整行宽的滑块.
@@ -368,6 +424,7 @@ function pairField(card, id, label, unit, min, max, step) {
   range.setAttribute('aria-label', label);
   [range, num].forEach((x) => { x.min = min; x.max = max; x.step = step; });
   field.append(head, range);
+  touchRange(range);
   card.append(field);
   return { range, num, hint };
 }
@@ -465,7 +522,7 @@ function buildMistCard(c, limits) {
     }
   });
   tNum.addEventListener('focus', () => locks.add(timerKey));
-  tNum.addEventListener('keydown', (e) => { if (e.key === 'Enter') tNum.blur(); });
+  enterConfirms(tNum);
   tNum.addEventListener('blur', () => {
     if (!locks.has(timerKey)) return;
     const v = Number(tNum.value);
@@ -755,16 +812,16 @@ function renderSystem() {
   if (!otaBusy) setChip($('otaChip'), s.ota_max_size ? '可以升级' : '不支持', s.ota_max_size ? 'ok' : 'off');
   setText($('sChip'), s.chip + ' (' + s.cores + ' 核, 版本 v' + Math.floor(s.chip_revision / 100) + '.' +
     (s.chip_revision % 100) + ')');
-  setText($('sFw'), s.firmware);
   setText($('sIdf'), s.idf);
   setText($('sFlash'), fmtBytes(s.flash_size));
   setText($('sPsram'), s.psram_size ? fmtBytes(s.psram_size) : '未检测到');
-  if (s.app_size !== null && s.app_partition_size !== null) {
-    setText($('sApp'), fmtBytes(s.app_size) + ' / ' + fmtBytes(s.app_partition_size) + ' (' +
-      (s.app_size * 100 / s.app_partition_size).toFixed(1) + ' %)');
-  } else {
-    setText($('sApp'), '未知');
-  }
+  setText($('otaProject'), s.project || '未知');
+  const known = s.app_size !== null && s.app_partition_size !== null;
+  const used = known ? s.app_size * 100 / s.app_partition_size : 0;
+  setText($('otaSize'), s.app_size !== null ? fmtBytes(s.app_size) : '未知');
+  setText($('otaCap'), s.app_partition_size !== null ? fmtBytes(s.app_partition_size) : '未知');
+  $('otaUsed').style.width = used + '%';
+  setText($('otaUsedText'), known ? '分区已用 ' + used.toFixed(1) + ' %' : '分区占用未知');
   setText($('sReset'), s.reset_reason);
 }
 
@@ -853,7 +910,7 @@ function bindLed() {
   picker.addEventListener('change', () => sendColor(picker.value));
 
   hex.addEventListener('focus', () => locks.add('ledColor'));
-  hex.addEventListener('keydown', (e) => { if (e.key === 'Enter') hex.blur(); });
+  enterConfirms(hex);
   hex.addEventListener('blur', () => {
     let v = hex.value.trim();
     if (v && v[0] !== '#') v = '#' + v;
@@ -868,7 +925,7 @@ function bindLed() {
 
   rgb.forEach((input) => {
     input.addEventListener('focus', () => locks.add('ledColor'));
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+    enterConfirms(input);
     input.addEventListener('blur', () => {
       // 焦点在三个框之间移动时不提交, 全部离开后一起提交.
       setTimeout(() => {
@@ -886,6 +943,7 @@ function bindLed() {
   });
 
   const bright = $('ledBright');
+  touchRange(bright);
   bright.addEventListener('input', () => {
     locks.add('ledBright');
     $('lBrightVal').textContent = bright.value + ' %';
@@ -1129,7 +1187,7 @@ $('otaFile').addEventListener('change', () => {
 });
 $('otaBtn').addEventListener('click', otaStart);
 
-const PAGES = ['home', 'mist', 'light', 'net'];
+const PAGES = ['home', 'mist', 'light', 'net', 'ota'];
 // 切换标签不往浏览器历史里加记录: 否则每点一次标签就多一步"返回",
 // 手机上一个横向滑动手势就会被带回上一个标签页.
 document.querySelectorAll('#tabs a').forEach((a) => {
