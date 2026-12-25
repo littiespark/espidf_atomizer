@@ -36,6 +36,9 @@ static const char *TAG = "web";
 
 #define BODY_MAX        512             // 请求体上限 (字节)
 #define CLIENT_HEADER   "wuhuaqi"       // 网页请求必须带 X-Requested-With: wuhuaqi
+#define OTA_CHUNK       4096            // 固件升级: 每次收这么多再写 Flash
+#define OTA_MIN_SIZE    (64 * 1024)     // 比这还小的文件不可能是本工程的固件
+#define OTA_RECV_TRIES  4               // 连续这么多次收不到数据 (每次 5 秒) 就放弃
 
 #define ST_200  "200 OK"
 #define ST_202  "202 Accepted"
@@ -200,7 +203,15 @@ static bool from_hotspot(httpd_req_t *req)
 // POST 额外要求:
 //  - 有 Origin 时必须和 Host 一致 (拦别的网站发来的请求);
 //  - 带自定义请求头和 JSON 类型 (跨站请求带这两项会先触发预检, 本机不应答预检, 浏览器就不会发出).
+// type: POST 请求体必须是这个类型.
+static bool guard(httpd_req_t *req, bool is_post, const char *type);
+
 static bool api_guard(httpd_req_t *req, bool is_post)
+{
+    return guard(req, is_post, "application/json");
+}
+
+static bool guard(httpd_req_t *req, bool is_post, const char *type)
 {
     char host[64];
     if (!host_allowed(req, host, sizeof(host))) {
@@ -226,8 +237,8 @@ static bool api_guard(httpd_req_t *req, bool is_post)
         return false;
     }
     if (httpd_req_get_hdr_value_str(req, "Content-Type", value, sizeof(value)) != ESP_OK ||
-        strncasecmp(value, "application/json", 16) != 0) {
-        send_error(req, ST_415, "bad_type", "请求体必须是 application/json");
+        strncasecmp(value, type, strlen(type)) != 0) {
+        send_error(req, ST_415, "bad_type", "请求体的 Content-Type 不对");
         return false;
     }
     // 修改类请求: 经路由器进来的必须带管理口令.
@@ -532,6 +543,17 @@ static cJSON *system_json(void)
         cJSON_AddNullToObject(o, "app_partition_size");
     }
     cJSON_AddStringToObject(o, "reset_reason", reset_reason_text(esp_reset_reason()));
+
+    // 无线升级: 新固件写到另一个应用分区, 所以上限是那个分区的大小.
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+    cJSON_AddStringToObject(o, "app_partition", running ? running->label : "未知");
+    cJSON_AddStringToObject(o, "project", esp_app_get_description()->project_name);
+    if (next) {
+        cJSON_AddNumberToObject(o, "ota_max_size", next->size);
+    } else {
+        cJSON_AddNullToObject(o, "ota_max_size");
+    }
     return o;
 }
 
@@ -956,6 +978,159 @@ static esp_err_t post_wifi_clear(httpd_req_t *req)
 
 // ---- 网页文件 --------------------------------------------------------------
 
+// ---- 无线升级 --------------------------------------------------------------
+
+static void restart_cb(void *arg)
+{
+    esp_restart();
+}
+
+// 收满 want 字节或者出错. 返回收到的字节数; 中途断开或超时返回 -1.
+static int ota_recv(httpd_req_t *req, char *buf, size_t want)
+{
+    size_t got = 0;
+    int idle = 0;
+    while (got < want) {
+        const int n = httpd_req_recv(req, buf + got, want - got);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++idle >= OTA_RECV_TRIES) {
+                return -1;
+            }
+            continue;
+        }
+        if (n <= 0) {
+            return -1;
+        }
+        idle = 0;
+        got += n;
+    }
+    return (int)got;
+}
+
+// 检查文件开头: 是不是 ESP 应用镜像, 是不是本工程的固件. 完整性由 esp_ota_end() 校验.
+static const char *ota_check_header(const char *buf, size_t len)
+{
+    const size_t desc_at = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+    if (len < desc_at + sizeof(esp_app_desc_t)) {
+        return "文件太小, 不是固件";
+    }
+    esp_image_header_t header;
+    memcpy(&header, buf, sizeof(header));
+    if (header.magic != ESP_IMAGE_HEADER_MAGIC) {
+        return "不是 ESP 固件文件 (请选 build 目录下的 espidf_atomizer.bin)";
+    }
+    if (header.chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID) {
+        return "这个固件不是给 ESP32-S3 编译的";
+    }
+    esp_app_desc_t desc;
+    memcpy(&desc, buf + desc_at, sizeof(desc));
+    if (desc.magic_word != ESP_APP_DESC_MAGIC_WORD) {
+        return "固件文件里没有应用信息 (不要选 bootloader.bin 或分区表)";
+    }
+    const esp_app_desc_t *mine = esp_app_get_description();
+    if (strncmp(desc.project_name, mine->project_name, sizeof(desc.project_name)) != 0) {
+        return "这不是本设备的固件 (工程名不一致)";
+    }
+    return NULL;
+}
+
+// POST /api/ota, 请求体就是固件文件本身 (application/octet-stream).
+// 出错时返回 ESP_FAIL: 请求体还没读完, 让服务器直接关掉这条连接.
+static esp_err_t post_ota(httpd_req_t *req)
+{
+    static char buf[OTA_CHUNK];             // HTTP 服务只有一个任务, 不会重入
+
+    if (!guard(req, true, "application/octet-stream")) {
+        return ESP_FAIL;
+    }
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (!part) {
+        send_error(req, ST_500, "no_partition", "分区表里没有可用于升级的应用分区");
+        return ESP_FAIL;
+    }
+    const size_t total = req->content_len;
+    if (total < OTA_MIN_SIZE) {
+        send_error(req, ST_400, "too_small", "文件太小, 不是固件");
+        return ESP_FAIL;
+    }
+    if (total > part->size) {
+        send_error(req, ST_413, "too_large", "固件比应用分区还大");
+        return ESP_FAIL;
+    }
+
+    // 第一块先检查再动 Flash: 选错文件时什么都不会被改.
+    int n = ota_recv(req, buf, OTA_CHUNK);
+    if (n < 0) {
+        return ESP_FAIL;
+    }
+    const char *problem = ota_check_header(buf, n);
+    if (problem) {
+        send_error(req, ST_400, "bad_image", problem);
+        return ESP_FAIL;
+    }
+
+    // 写 Flash 期间控制任务的节拍会被拖慢, 所以先把四路关掉. 升级完会重启, 重启后本来也是全关.
+    control_all_off();
+    ESP_LOGW(TAG, "开始无线升级: %u 字节 -> 分区 %s", (unsigned)total, part->label);
+
+    esp_ota_handle_t handle = 0;
+    esp_err_t err = esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_begin: %s", esp_err_to_name(err));
+        send_error(req, ST_500, "ota_begin", "无法开始写入升级分区");
+        return ESP_FAIL;
+    }
+    size_t done = 0;
+    while (true) {
+        err = esp_ota_write(handle, buf, n);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ota_write: %s", esp_err_to_name(err));
+            esp_ota_abort(handle);
+            send_error(req, ST_500, "ota_write", "写入 Flash 失败, 原固件没有受影响");
+            return ESP_FAIL;
+        }
+        done += n;
+        if (done >= total) {
+            break;
+        }
+        const size_t want = total - done < OTA_CHUNK ? total - done : OTA_CHUNK;
+        n = ota_recv(req, buf, want);
+        if (n < 0) {
+            ESP_LOGE(TAG, "升级中断: 收到 %u / %u 字节", (unsigned)done, (unsigned)total);
+            esp_ota_abort(handle);
+            send_error(req, ST_408, "timeout", "上传中断, 原固件没有受影响");
+            return ESP_FAIL;
+        }
+    }
+
+    // esp_ota_end 会校验整个镜像 (校验和与 SHA-256), 不通过就不会切换启动分区.
+    err = esp_ota_end(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_end: %s", esp_err_to_name(err));
+        send_error(req, ST_400, "bad_image", "固件校验不通过 (文件损坏或不完整), 原固件没有受影响");
+        return ESP_OK;                      // 请求体已经读完, 连接可以保留
+    }
+    err = esp_ota_set_boot_partition(part);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ota_set_boot_partition: %s", esp_err_to_name(err));
+        send_error(req, ST_500, "ota_boot", "无法切换启动分区, 原固件没有受影响");
+        return ESP_OK;
+    }
+    ESP_LOGW(TAG, "升级写入完成, 1.5 秒后重启");
+
+    // 先把应答发出去再重启.
+    static esp_timer_handle_t timer;
+    const esp_timer_create_args_t args = { .callback = restart_cb, .name = "ota_restart" };
+    if (timer || esp_timer_create(&args, &timer) == ESP_OK) {
+        esp_timer_start_once(timer, 1500 * 1000);
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddStringToObject(root, "partition", part->label);
+    cJSON_AddNumberToObject(root, "restart_in_ms", 1500);
+    return send_json(req, ST_200, root);
+}
+
 static esp_err_t send_file(httpd_req_t *req, const char *type, const char *start, const char *end)
 {
     httpd_resp_set_type(req, type);
@@ -1059,6 +1234,7 @@ esp_err_t web_server_start(void)
         { .uri = "/api/wifi/scan", .method = HTTP_POST, .handler = post_wifi_scan },
         { .uri = "/api/wifi/connect", .method = HTTP_POST, .handler = post_wifi_connect },
         { .uri = "/api/wifi/clear", .method = HTTP_POST, .handler = post_wifi_clear },
+        { .uri = "/api/ota", .method = HTTP_POST, .handler = post_ota },
         // 放在最后: 上面都不匹配的 GET.
         { .uri = "/*", .method = HTTP_GET, .handler = get_static },
     };

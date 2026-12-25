@@ -17,7 +17,9 @@ CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 
-# 分区表: 两个 6 MiB 应用分区, 为以后做 OTA 预留 (本版没有 OTA 功能).
+# 分区表: 两个 6 MiB 应用分区, 无线升级时新固件写到没在用的那个.
+# 回滚: 升级后的新固件要在网页服务起来后确认自己, 否则下次重启退回旧固件.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 

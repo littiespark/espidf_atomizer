@@ -2,7 +2,7 @@
 
 ESP32-S3 输出四路独立 PWM 驱动雾化驱动板，读取缺水检测信号，并提供 WiFi 网页管理界面。
 
-当前版本 V0.2.0_20261224。功率调节、定时、参数保存、WiFi 配网、网页和 API 的说明见 [WEB_CONTROL_README.md](WEB_CONTROL_README.md)。
+当前版本 V0.3.0_20261224（新增网页无线升级）。功率调节、定时、参数保存、WiFi 配网、网页和 API 的说明见 [WEB_CONTROL_README.md](WEB_CONTROL_README.md)。
 
 ## 对应的硬件
 

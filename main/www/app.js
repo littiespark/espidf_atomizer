@@ -250,7 +250,7 @@ function setOnline(isOnline) {
 }
 
 async function poll() {
-  if (polling) return;
+  if (polling || otaBusy) return;     // 升级上传期间设备顾不上别的请求, 不去打扰
   polling = true;
   const startEpoch = epoch;
   let again = false;
@@ -750,6 +750,9 @@ function renderWifi() {
 function renderSystem() {
   if (!sysInfo) return;
   const s = sysInfo;
+  setText($('otaVer'), s.firmware);
+  setText($('otaPart'), s.app_partition || '未知');
+  if (!otaBusy) setChip($('otaChip'), s.ota_max_size ? '可以升级' : '不支持', s.ota_max_size ? 'ok' : 'off');
   setText($('sChip'), s.chip + ' (' + s.cores + ' 核, 版本 v' + Math.floor(s.chip_revision / 100) + '.' +
     (s.chip_revision % 100) + ')');
   setText($('sFw'), s.firmware);
@@ -1011,6 +1014,120 @@ function bindNet() {
 }
 
 // ---- 页面切换和主题 --------------------------------------------------------
+
+// ---- 无线升级 --------------------------------------------------------------
+
+let otaBusy = false;
+
+function otaResult(text, kind) {
+  const box = $('otaResult');
+  box.hidden = !text;
+  box.textContent = text || '';
+  box.className = 'result' + (kind ? ' is-' + kind : '');
+}
+function otaProgress(pct) {
+  $('otaBar').hidden = pct === null;
+  if (pct !== null) $('otaFill').style.width = pct + '%';
+}
+
+// 用 XMLHttpRequest 是因为它能报告上传进度. 请求体就是文件本身.
+function otaUpload(file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/ota');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Requested-With', 'wuhuaqi');
+    if (adminKey) xhr.setRequestHeader('X-Admin-Key', adminKey);
+    xhr.timeout = 180000;
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) otaProgress(Math.floor(e.loaded * 100 / e.total));
+    };
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch (e) { /* 不是 JSON */ }
+      if (xhr.status === 200 && data && data.ok) resolve(data);
+      else reject(new Error((data && data.message) || ('升级失败 (' + xhr.status + ')')));
+    };
+    xhr.onerror = () => reject(new Error('上传中断. 设备拒绝了这个文件, 或者网络断开'));
+    xhr.ontimeout = () => reject(new Error('上传超时'));
+    xhr.send(file);
+  });
+}
+
+// 等设备重启回来. 返回新的 /api/system, 等不到返回 null.
+async function otaWaitReboot() {
+  const deadline = Date.now() + 90000;
+  await new Promise((r) => setTimeout(r, 4000));
+  while (Date.now() < deadline) {
+    try {
+      return await apiOnce('GET', '/api/system');
+    } catch (e) {
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+  return null;
+}
+
+async function otaStart() {
+  const file = $('otaFile').files[0];
+  if (!file || otaBusy) return;
+  const max = sysInfo && sysInfo.ota_max_size;
+  if (!max) { otaResult('设备不支持无线升级', 'danger'); return; }
+  if (file.size > max) { otaResult('文件比应用分区还大 (' + fmtBytes(file.size) + ' / ' + fmtBytes(max) + ')', 'danger'); return; }
+  if (file.size < 65536) { otaResult('文件太小, 不是固件', 'danger'); return; }
+  const head = new Uint8Array(await file.slice(0, 1).arrayBuffer());
+  if (head[0] !== 0xE9) { otaResult('这不是 ESP 固件文件. 请选 build 目录下的 espidf_atomizer.bin', 'danger'); return; }
+
+  const ok = await confirmDialog('升级固件',
+    '文件: ' + file.name + ' (' + fmtBytes(file.size) + ')\n当前版本: ' + (sysInfo.firmware || '未知') +
+    '\n\n四路雾化会关闭, 设备会重启. 升级过程中不要断电.', '开始升级');
+  if (!ok) return;
+  // 先用一个小请求确认口令: 口令不对时在这里就问, 不用等整个文件传完才知道.
+  try {
+    await api('POST', '/api/auth/check', {});
+  } catch (e) {
+    otaResult(e.message, 'danger');
+    return;
+  }
+
+  otaBusy = true;
+  const before = sysInfo.firmware;
+  $('otaBtn').disabled = true;
+  $('otaFile').disabled = true;
+  setChip($('otaChip'), '正在上传', 'warn');
+  otaResult('正在上传, 请不要关闭页面或断电…', 'warn');
+  otaProgress(0);
+  try {
+    await otaUpload(file);
+    otaProgress(100);
+    setChip($('otaChip'), '正在重启', 'warn');
+    otaResult('固件已写入并校验通过, 设备正在重启…', 'warn');
+    const info = await otaWaitReboot();
+    if (!info) {
+      otaResult('设备重启后一直连不上. 如果它换了 IP 地址, 请用新地址重新打开页面.', 'danger');
+      setChip($('otaChip'), '连不上', 'danger');
+    } else {
+      otaResult('升级完成: ' + before + ' → ' + info.firmware + '. 页面即将刷新.', 'ok');
+      setChip($('otaChip'), '升级完成', 'ok');
+      setTimeout(() => location.reload(), 2500);     // 网页文件也在固件里, 要重新加载
+      return;
+    }
+  } catch (e) {
+    otaResult(e.message + '. 原固件没有受影响.', 'danger');
+    setChip($('otaChip'), '升级失败', 'danger');
+    otaProgress(null);
+  }
+  otaBusy = false;
+  $('otaFile').disabled = false;
+  $('otaBtn').disabled = !$('otaFile').files.length;
+  poll();
+}
+
+$('otaFile').addEventListener('change', () => {
+  $('otaBtn').disabled = otaBusy || !$('otaFile').files.length;
+  otaResult('', '');
+});
+$('otaBtn').addEventListener('click', otaStart);
 
 const PAGES = ['home', 'mist', 'light', 'net'];
 // 切换标签不往浏览器历史里加记录: 否则每点一次标签就多一步"返回",

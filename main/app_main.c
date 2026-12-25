@@ -5,6 +5,7 @@
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "led.h"
@@ -35,6 +36,26 @@ static void button_poll(void)
         } else {
             ESP_LOGW(TAG, "按键: 缺水保护生效, 没有打开");
         }
+    }
+}
+
+// 无线升级后第一次启动: 网页服务能起来才把新固件标记为有效.
+// 没标记的话, 下次重启时 bootloader 会退回升级前的固件 (需要 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE).
+// 这样新固件即使连网页都起不来, 重新上电一次就能回到旧固件再升级.
+static void confirm_new_firmware(bool web_ok)
+{
+    esp_ota_img_states_t state;
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (!running || esp_ota_get_state_partition(running, &state) != ESP_OK ||
+        state != ESP_OTA_IMG_PENDING_VERIFY) {
+        return;
+    }
+    if (!web_ok) {
+        ESP_LOGE(TAG, "新固件的网页服务没有起来: 不确认, 下次重启将退回旧固件");
+        return;
+    }
+    if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+        ESP_LOGI(TAG, "无线升级成功, 新固件已确认 (分区 %s)", running->label);
     }
 }
 
@@ -77,13 +98,18 @@ void app_main(void)
     ESP_ERROR_CHECK(commands_start());
 
     // 网络是附加功能: 失败时串口和按键照常可用.
+    bool web_ok = false;
     if (nvs_err == ESP_OK) {
         if (wifi_mgr_start() != ESP_OK) {
             ESP_LOGE(TAG, "WiFi 启动失败, 只能用串口和按键控制");
         } else if (web_server_start() != ESP_OK) {
             ESP_LOGE(TAG, "网页服务启动失败");
+        } else {
+            web_ok = true;
         }
     }
+
+    confirm_new_firmware(web_ok);
 
     while (true) {
         button_poll();

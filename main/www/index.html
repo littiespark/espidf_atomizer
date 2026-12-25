@@ -262,6 +262,21 @@
         <button class="btn" id="keyForget" type="button">让本浏览器忘记口令</button>
       </article>
       <article class="card">
+        <div class="card-head"><h2>固件升级</h2><span class="state" id="otaChip">—</span></div>
+        <dl class="kv">
+          <dt>当前版本</dt><dd id="otaVer">—</dd>
+          <dt>运行分区</dt><dd id="otaPart">—</dd>
+        </dl>
+        <div class="field">
+          <label for="otaFile">固件文件 (build 目录下的 espidf_atomizer.bin)</label>
+          <input class="input file" type="file" id="otaFile" accept=".bin,application/octet-stream">
+        </div>
+        <div class="bar" id="otaBar" hidden><i id="otaFill"></i></div>
+        <button class="btn btn-primary btn-block" id="otaBtn" type="button" disabled>上传并升级</button>
+        <div class="result" id="otaResult" hidden></div>
+        <p class="note">升级时四路雾化会关闭, 设备自动重启, 约需半分钟. 雾化参数, 灯光和 WiFi 设置都保留. 升级过程中不要断电.</p>
+      </article>
+      <article class="card">
         <div class="card-head"><h2>清除 WiFi</h2></div>
         <p class="note">只删除保存的路由器名称和密码, 雾化参数和灯光设置不受影响. 清除后设备回到热点配网模式.</p>
         <button class="btn btn-danger" id="wClear" type="button">清除已保存的 WiFi</button>

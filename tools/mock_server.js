@@ -151,13 +151,17 @@ const post = {
   },
 };
 
+let otaPart = 'ota_0';
+let mockFw = 'MOCK';
+
 const get = {
   '/api/status': () => ({ ok: true, device: '雾化器', firmware: 'MOCK', channels: ch.map(channelJson), limits: LIM,
     water: waterJson(), led: ledJson(), wifi: wifiJson(), sys: memJson(),
     save: Date.now() < saveUntil ? 'pending' : 'saved', auth_required: authRequired }),
   '/api/system': () => Object.assign(memJson(), { ok: true, chip: 'ESP32-S3', chip_revision: 2, cores: 2,
-    firmware: 'MOCK', idf: 'v6.0.2', flash_size: 16777216, psram_size: 8388608, app_size: 1153000,
-    app_partition_size: 6291456, reset_reason: '上电' }),
+    firmware: mockFw, idf: 'v6.0.2', flash_size: 16777216, psram_size: 8388608, app_size: 1153000,
+    app_partition_size: 6291456, reset_reason: otaPart === 'ota_0' ? '上电' : '软件重启',
+    app_partition: otaPart, project: 'espidf_atomizer', ota_max_size: 6291456 }),
   '/api/channels': () => ({ ok: true, channels: ch.map(channelJson), limits: LIM, save: 'saved' }),
   '/api/water': () => Object.assign(waterJson(), { ok: true }),
   '/api/led': () => Object.assign(ledJson(), { ok: true }),
@@ -183,6 +187,26 @@ http.createServer((req, res) => {
   if (p === '/mock/auth') { authRequired = url.searchParams.get('on') === '1'; return send(res, 200, { ok: true, authRequired }); }
   if (p.startsWith('/api/') && Date.now() < offlineUntil) return req.socket.destroy();
 
+  // 模拟无线升级: 收完文件, 检查第一个字节, 然后"重启" 6 秒.
+  if (req.method === 'POST' && p === '/api/ota') {
+    if (req.headers['x-requested-with'] !== 'wuhuaqi') return fail(res, 403, 'bad_client', '缺少 X-Requested-With 请求头');
+    if (!String(req.headers['content-type']).startsWith('application/octet-stream')) return fail(res, 415, 'bad_type', '请求体的 Content-Type 不对');
+    if (authRequired && req.headers['x-admin-key'] !== ADMIN_KEY) return fail(res, 401, 'bad_key', '管理口令不对');
+    let size = 0;
+    let first = -1;
+    req.on('data', (d) => { if (first < 0) first = d[0]; size += d.length; });
+    req.on('end', () => {
+      if (first !== 0xE9) return fail(res, 400, 'bad_image', '不是 ESP 固件文件 (请选 build 目录下的 espidf_atomizer.bin)');
+      ch.forEach((c) => { c.on = false; });
+      send(res, 200, { ok: true, partition: otaPart === 'ota_0' ? 'ota_1' : 'ota_0', restart_in_ms: 1500 });
+      setTimeout(() => {
+        offlineUntil = Date.now() + 6000;
+        otaPart = otaPart === 'ota_0' ? 'ota_1' : 'ota_0';
+        mockFw = 'MOCK-' + size;
+      }, 1500);
+    });
+    return undefined;
+  }
   if (req.method === 'GET' && get[p]) return send(res, 200, get[p]());
   if (req.method === 'POST' && post[p]) {
     if (req.headers['x-requested-with'] !== 'wuhuaqi') return fail(res, 403, 'bad_client', '缺少 X-Requested-With 请求头');
