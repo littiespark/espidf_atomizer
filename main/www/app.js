@@ -370,9 +370,16 @@ function bindPair(o) {
   o.range.addEventListener('input', () => {
     locks.add(o.key);
     o.num.value = o.range.value;
-    if (o.live) o.live.push(Number(o.range.value));
+    if (!o.live) return;
+    o.live.push(Number(o.range.value));
+    dragging.add(o.key);
+    renderSave();
   });
-  o.range.addEventListener('change', () => commit(Number(o.range.value)));
+  o.range.addEventListener('change', async () => {
+    await commit(Number(o.range.value));
+    dragging.delete(o.key);     // 提交完, 读到新状态后才离开"调节中", 不会先闪一下"已保存"
+    renderSave();
+  });
   o.num.addEventListener('focus', () => locks.add(o.key));
   o.num.addEventListener('input', () => locks.add(o.key));
   enterConfirms(o.num, () => commitNum());     // blur 已经提交过时, 这次会因为锁或 busy 而跳过
@@ -394,6 +401,13 @@ function touchRange(range) {
   const wrap = el('div', 'range-wrap');
   range.replaceWith(wrap);
   wrap.append(range);
+  // 用鼠标拖一圈又回到原来的值时, 浏览器不发 change, 这里补一个, 否则控件会一直锁着.
+  let dirty = false;
+  range.addEventListener('input', () => { dirty = true; });
+  range.addEventListener('change', () => { dirty = false; });
+  document.addEventListener('pointerup', () => {
+    if (dirty && !g) setTimeout(() => { if (dirty) range.dispatchEvent(new Event('change', { bubbles: true })); }, 50);
+  });
   let g = null;                 // 当前手势
   const set = (value) => {
     const old = range.value;
@@ -679,6 +693,15 @@ function agoText(uptimeAtEvent) {
   return fmtDuration(ago) + '前 (上电后 ' + fmtDuration(uptimeAtEvent) + ')';
 }
 
+// 设备在参数停止变化 2 秒后才写入存储. 拖动期间还没到保存这一步, 所以显示"调节中".
+const dragging = new Set();     // 正在拖动的通道参数
+function renderSave() {
+  if (st.save === 'error') setChip($('saveChip'), '保存失败', 'danger');
+  else if (dragging.size) setChip($('saveChip'), '调节中', 'off');
+  else if (st.save === 'pending') setChip($('saveChip'), '正在保存…', 'off');
+  else setChip($('saveChip'), '参数已保存', 'ok');
+}
+
 function renderWater() {
   const w = st.water;
   setBar($('sbWater'), w.level_ok ? '水位正常' : '缺水', w.level_ok ? 'ok' : 'danger');
@@ -699,10 +722,8 @@ function renderWater() {
     '无水运行会烧坏雾化片. 重启设备后保护会自动恢复.');
   if (!locks.has('guard')) $('guardSw').checked = w.protection;
 
-  const save = st.save;
-  setChip($('saveChip'), save === 'saved' ? '参数已保存' : (save === 'pending' ? '正在保存…' : '保存失败'),
-    save === 'saved' ? 'ok' : (save === 'pending' ? 'warn' : 'danger'));
-  setHidden($('bnSave'), save !== 'error' && !st.auto.save_failed);
+  renderSave();
+  setHidden($('bnSave'), st.save !== 'error' && !st.auto.save_failed);
 }
 
 function hexToRgb(hex) {
