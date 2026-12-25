@@ -6,6 +6,7 @@
 //
 // 调试开关 (GET): /mock/water?ok=0|1   模拟缺水 / 恢复
 //                 /mock/offline?s=10   接下来 10 秒不应答 (模拟断线)
+//                 /mock/sensor?ok=0|1  拔掉 / 插上温湿度传感器;  /mock/rh?v=40  设定湿度
 //                 /mock/auth?on=1|0    模拟经路由器访问 (要管理口令 testkey123) / 从热点访问
 
 const http = require('http');
@@ -29,27 +30,96 @@ let offlineUntil = 0;
 let authRequired = false;
 const ADMIN_KEY = 'testkey123';
 
+// ---- 自动运行. 时间加快 20 倍: 这里的 1 分钟只有 3 秒 ----
+const MIN = 3000;
+const auto = { mode: 'off', phase: 'idle', last_end: 'none', phase_left_s: 0, ends_in_s: 0, channels: 1,
+  target_rh: 55, hyst_rh: 3, cycle_on_min: 5, cycle_off_min: 10, clean_hours: 20, save_failed: false, schedule_on: false,
+  slots: [0, 1, 2, 3].map(() => ({ on: false, mode: 'cycle', days: 127, start_min: 480, end_min: 540 })),
+  presets: [[25, 480], [60, 0], [100, 60]].map(([p, t]) => GPIOS.map(() => ({ duty_pct: 0, power_pct: p, timer_min: t }))),
+  used_s: [75600, 0, 0, 0], sweep: { active: false, ch: 0, freq_hz: 0, from_hz: 0, to_hz: 0 } };
+const sensor = { ok: true, rh: 48, temp: 24.6 };
+let clock = 'none';
+const events = [];
+let seq = 0;
+let runAt = 0;
+let sweepNext = 0, sweepStep = 0, sweepDwell = 0;
+let posts = 0;
+function log(type, c, arg, detail) {
+  events.unshift({ seq: ++seq, uptime_s: uptime(), type, ch: c, arg, detail: detail || '' });
+  events.length = Math.min(events.length, 60);
+}
+const enabled = (i) => (auto.channels >> i) & 1;
+function turnOff(c, reason) {
+  if (c.on || c.auto) log('off', ch.indexOf(c), 0, reason);
+  c.on = false; c.reason = reason; if (reason !== 'auto') c.auto = false;
+}
+function finish(end) {
+  if (auto.mode === 'off') return;
+  ch.forEach((c) => { if (c.auto) { turnOff(c, 'auto'); c.auto = false; } });
+  auto.mode = 'off'; auto.phase = 'idle'; auto.last_end = end;
+  log('auto_end', -1, 0, end);
+}
+function sweepEnd(mark) {
+  const s = auto.sweep;
+  if (!s.active) return false;
+  s.active = false;
+  if (mark) ch[s.ch].freq = s.freq_hz; else if (ch[s.ch].on) turnOff(ch[s.ch], 'user');
+  return true;
+}
+function autoTick() {
+  const s = auto.sweep;
+  if (s.active && !ch[s.ch].on) sweepEnd(false);
+  if (s.active && Date.now() >= sweepNext) {
+    if (s.freq_hz + sweepStep > s.to_hz) sweepEnd(false);
+    else { s.freq_hz += sweepStep; sweepNext = Date.now() + sweepDwell; }
+  }
+  sensor.rh += ch.some((c) => c.on) ? 0.05 : (sensor.rh > 45 ? -0.03 : 0);
+  if (auto.mode === 'off') return;
+  if (!ch.some((c) => c.auto)) return finish(blocked() ? 'water' : 'channels');
+  let want = false;
+  auto.phase = 'resting';
+  if (auto.mode === 'cycle') {
+    const on = auto.cycle_on_min * MIN, period = on + auto.cycle_off_min * MIN, t = (Date.now() - runAt) % period;
+    want = t < on;
+    auto.phase_left_s = Math.floor(((want ? on : period) - t) * 60 / MIN);
+  } else if (!sensor.ok) auto.phase = 'no_sensor';
+  else want = ch.some((c) => c.auto && c.on) ? sensor.rh < auto.target_rh : sensor.rh <= auto.target_rh - auto.hyst_rh;
+  if (want) auto.phase = 'misting';
+  ch.forEach((c, i) => {
+    if (!c.auto || c.on === want) return;
+    if (want) { c.on = true; c.reason = 'none'; log('on', i, 1); } else turnOff(c, 'auto');
+  });
+}
+const needStart = (res) => {
+  if (blocked()) { fail(res, 409, 'water_low', '缺水或探头开路, 缺水保护已禁止开启. 请加水后重试'); return false; }
+  if (!auto.channels) { fail(res, 409, 'not_enabled', '通道没有标记为已接雾化片, 不能开启'); return false; }
+  return true;
+};
+
 const uptime = () => Math.floor((Date.now() - boot) / 1000);
 const blocked = () => water.guard && !water.ok;
 const actualFreq = (f) => Math.round(80e6 / Math.round(80e6 / f));
 
 function tick() {
   ch.forEach((c) => {
-    if (c.on && blocked()) { c.on = false; c.reason = 'water'; water.trips++; water.last = uptime(); }
-    if (c.on && c.deadline && Date.now() >= c.deadline) { c.on = false; c.reason = 'timer'; }
+    if ((c.on || c.auto) && blocked()) { turnOff(c, 'water'); water.trips++; water.last = uptime(); }
+    if (c.on && c.deadline && Date.now() >= c.deadline) turnOff(c, 'timer');
   });
+  autoTick();
 }
 setInterval(tick, 100);
 
 function turnOn(c) {
+  if (!c.on) log('on', ch.indexOf(c), 0);
+  c.auto = false;
   c.on = true;
   c.reason = 'none';
   c.deadline = c.timer ? Date.now() + c.timer * 60000 : 0;
 }
 
 function channelJson(c, i) {
-  return { ch: i, name: 'P' + (i + 1), gpio: GPIOS[i], on: c.on, output: c.on && c.power > 0,
-    state: !c.on ? (blocked() ? 'blocked' : 'off') : (c.power === 0 ? 'zero_power' : 'running'),
+  return { ch: i, name: 'P' + (i + 1), gpio: GPIOS[i], on: c.on, enabled: !!enabled(i), automatic: !!c.auto, output: c.on && c.power > 0,
+    state: !c.on ? (!enabled(i) ? 'disabled' : blocked() ? 'blocked' : c.auto ? 'resting' : 'off') : (c.power === 0 ? 'zero_power' : 'running'),
     freq_hz: c.freq, freq_actual_hz: actualFreq(c.freq), duty_pct: c.duty, power_pct: c.power,
     timer_min: c.timer, remaining_s: c.on && c.deadline ? Math.ceil((c.deadline - Date.now()) / 1000) : 0,
     stop_reason: c.reason };
@@ -89,7 +159,8 @@ const post = {
     if ('power_pct' in b && !isInt(b.power_pct, 0, 100)) return fail(res, 400, 'bad_power', 'power_pct 必须是 0~100 的整数');
     if ('timer_min' in b && !isInt(b.timer_min, 0, 1440)) return fail(res, 400, 'bad_timer', 'timer_min 必须是 0~1440 的整数');
     const c = ch[b.ch];
-    if (b.on === false) { c.on = false; c.reason = 'user'; }
+    posts++;
+    if (b.on === false) turnOff(c, 'user');
     if ('freq_hz' in b) c.freq = b.freq_hz;
     if ('duty_pct' in b) c.duty = b.duty_pct;
     if ('power_pct' in b) c.power = b.power_pct;
@@ -97,6 +168,7 @@ const post = {
     if (Object.keys(b).some((k) => k !== 'ch' && k !== 'on')) saveUntil = Date.now() + 2000;
     if (b.on === true) {
       if (blocked()) return fail(res, 409, 'water_low', '缺水或探头开路, 缺水保护已禁止开启. 请加水后重试');
+      if (!enabled(b.ch)) return fail(res, 409, 'not_enabled', '通道没有标记为已接雾化片, 不能开启');
       turnOn(c);
     }
     send(res, 200, { ok: true, channel: channelJson(c, b.ch) });
@@ -104,7 +176,8 @@ const post = {
   '/api/channels/all'(b, res) {
     if (typeof b.on !== 'boolean') return fail(res, 400, 'bad_on', 'on 必填');
     if (b.on && blocked()) return fail(res, 409, 'water_low', '缺水或探头开路, 缺水保护已禁止开启. 请加水后重试');
-    ch.forEach((c) => { if (b.on) turnOn(c); else { c.on = false; c.reason = 'user'; } });
+    if (b.on && !needStart(res)) return undefined;
+    ch.forEach((c, i) => { if (!b.on) turnOff(c, 'user'); else if (enabled(i)) turnOn(c); });
     send(res, 200, { ok: true });
   },
   '/api/water/protection'(b, res) {
@@ -122,6 +195,69 @@ const post = {
     if ('brightness' in b) led.brightness = b.brightness;
     send(res, 200, Object.assign(ledJson(), { ok: true, saved: true }));
   },
+  '/api/auto/run'(b, res) {
+    if (!['humidity', 'cycle', 'off'].includes(b.mode)) return fail(res, 400, 'bad_mode', 'mode 必须是 humidity, cycle 或 off');
+    if (b.mode === 'off') { finish('user'); return send(res, 200, { ok: true }); }
+    if (b.mode === 'humidity' && !sensor.ok) return fail(res, 409, 'no_sensor', '没有读到温湿度传感器, 不能启动恒湿');
+    if (!needStart(res)) return undefined;
+    finish('user');
+    ch.forEach((c, i) => { c.auto = !!enabled(i); });
+    Object.assign(auto, { mode: b.mode, last_end: 'none' });
+    runAt = Date.now();
+    log('auto_start', -1, 0, b.mode);
+    autoTick();
+    return send(res, 200, { ok: true });
+  },
+  '/api/auto/config'(b, res) {
+    const lim = { channels: [0, 15], target_rh: [30, 80], hyst_rh: [2, 10], cycle_on_min: [1, 240], cycle_off_min: [1, 240], clean_hours: [0, 500] };
+    const keys = Object.keys(lim).filter((k) => k in b);
+    if (!keys.length || keys.some((k) => !isInt(b[k], lim[k][0], lim[k][1]))) return fail(res, 400, 'bad_value', '参数超范围');
+    keys.forEach((k) => { auto[k] = b[k]; });
+    ch.forEach((c, i) => { if (!enabled(i) && (c.on || c.auto)) turnOff(c, 'user'); });
+    return send(res, 200, { ok: true });
+  },
+  '/api/auto/schedule'(b, res) {
+    if (typeof b.enabled === 'boolean') { auto.schedule_on = b.enabled; return send(res, 200, { ok: true }); }
+    if (!isInt(b.index, 0, 3) || typeof b.on !== 'boolean' || !isInt(b.days, 1, 127) || !isInt(b.start_min, 0, 1439) ||
+      !isInt(b.end_min, 0, 1439)) return fail(res, 400, 'bad_slot', '计划的内容不完整或超范围, 至少选一天');
+    if (b.start_min === b.end_min) return fail(res, 400, 'bad_slot', '开始和结束时间不能相同, 模式必须有效');
+    auto.slots[b.index] = { on: b.on, mode: b.mode, days: b.days, start_min: b.start_min, end_min: b.end_min };
+    return send(res, 200, { ok: true });
+  },
+  '/api/preset'(b, res) {
+    if (!isInt(b.index, 0, 2)) return fail(res, 400, 'bad_preset', 'index 应为 0~2');
+    if (b.action === 'save') {
+      auto.presets[b.index] = ch.map((c) => ({ duty_pct: c.duty, power_pct: c.power, timer_min: c.timer }));
+      return send(res, 200, { ok: true });
+    }
+    if (!needStart(res)) return undefined;
+    finish('user');
+    log('preset', -1, b.index);
+    ch.forEach((c, i) => {
+      if (!enabled(i)) return;
+      const p = auto.presets[b.index][i];
+      if (p.duty_pct) c.duty = p.duty_pct;
+      c.power = p.power_pct;
+      c.timer = p.timer_min;
+      turnOn(c);
+    });
+    return send(res, 200, { ok: true });
+  },
+  '/api/cleaned'(b, res) { auto.used_s[b.ch] = 0; log('cleaned', b.ch, 0); send(res, 200, { ok: true }); },
+  '/api/sweep'(b, res) {
+    if (b.action !== 'start') {
+      return sweepEnd(b.action === 'mark') || b.action === 'stop' ? send(res, 200, { ok: true })
+        : fail(res, 409, 'not_sweeping', '扫频已经结束, 没有可以保存的频率');
+    }
+    if (auto.mode !== 'off') return fail(res, 409, 'auto_running', '请先停止自动运行');
+    if (!needStart(res)) return undefined;
+    if (!enabled(b.ch)) return fail(res, 409, 'not_enabled', '通道没有标记为已接雾化片, 不能开启');
+    turnOn(ch[b.ch]);
+    sweepStep = b.step_hz; sweepDwell = b.dwell_ms; sweepNext = Date.now() + b.dwell_ms;
+    auto.sweep = { active: true, ch: b.ch, freq_hz: b.from_hz, from_hz: b.from_hz, to_hz: b.to_hz };
+    return send(res, 200, { ok: true });
+  },
+  '/api/clock'(b, res) { if (clock === 'none') clock = 'browser'; send(res, 200, { ok: true }); },
   '/api/auth/check'(b, res) { send(res, 200, { ok: true }); },
   '/api/wifi/scan'(b, res) {
     wifi.scan = 'scanning';
@@ -156,8 +292,11 @@ let mockFw = 'MOCK';
 
 const get = {
   '/api/status': () => ({ ok: true, device: '雾化器', firmware: 'MOCK', channels: ch.map(channelJson), limits: LIM,
-    water: waterJson(), led: ledJson(), wifi: wifiJson(), sys: memJson(),
+    water: waterJson(), led: ledJson(), wifi: wifiJson(), sys: memJson(), auto, event_seq: seq,
+    sensor: { model: 'SHT4x', valid: sensor.ok, temp_c: sensor.ok ? sensor.temp : null, rh_pct: sensor.ok ? Math.round(sensor.rh * 10) / 10 : null },
+    clock: { source: clock, epoch: clock === 'none' ? 0 : Math.floor(Date.now() / 1000) },
     save: Date.now() < saveUntil ? 'pending' : 'saved', auth_required: authRequired }),
+  '/api/events': () => ({ ok: true, events }),
   '/api/system': () => Object.assign(memJson(), { ok: true, chip: 'ESP32-S3', chip_revision: 2, cores: 2,
     firmware: mockFw, idf: 'v6.0.2', flash_size: 16777216, psram_size: 8388608, app_size: 1153000,
     app_partition_size: 6291456, reset_reason: otaPart === 'ota_0' ? '上电' : '软件重启',
@@ -179,10 +318,15 @@ const get = {
 const TYPES = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8' };
 
+log('boot', -1, 1, '上电');
+
 http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
   if (p === '/mock/water') { water.ok = url.searchParams.get('ok') !== '0'; return send(res, 200, waterJson()); }
+  if (p === '/mock/sensor') { sensor.ok = url.searchParams.get('ok') !== '0'; log('sensor', -1, sensor.ok ? 1 : 0); return send(res, 200, sensor); }
+  if (p === '/mock/rh') { sensor.rh = Number(url.searchParams.get('v')); return send(res, 200, sensor); }
+  if (p === '/mock/posts') return send(res, 200, { posts });
   if (p === '/mock/offline') { offlineUntil = Date.now() + 1000 * Number(url.searchParams.get('s') || 10); return send(res, 200, { ok: true }); }
   if (p === '/mock/auth') { authRequired = url.searchParams.get('on') === '1'; return send(res, 200, { ok: true, authRequired }); }
   if (p.startsWith('/api/') && Date.now() < offlineUntil) return req.socket.destroy();

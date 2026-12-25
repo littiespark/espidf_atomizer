@@ -17,6 +17,7 @@ typedef enum {
     CONTROL_STOP_TIMER,     // 定时结束
     CONTROL_STOP_WATER,     // 缺水保护
     CONTROL_STOP_FAULT,     // PWM 驱动返回错误
+    CONTROL_STOP_AUTO,      // 自动运行的间歇 (湿度已到, 循环停歇) 或自动运行结束
 } control_stop_t;
 
 // 会保存到 NVS 的参数.
@@ -29,6 +30,8 @@ typedef struct {
 
 typedef struct {
     bool on;                    // 用户要求开启. 间歇调制暂停输出时仍为 true
+    bool enabled;               // 已接雾化片, 允许打开
+    bool automatic;             // 正由自动运行接管 (可能正处在间歇中)
     bool output;                // 此刻 PWM 是否在输出 (间歇调制的瞬时状态)
     control_params_t params;
     uint32_t freq_actual_hz;    // 定时器取整后的实际频率
@@ -55,11 +58,20 @@ esp_err_t control_init(const control_params_t params[BOARD_CH_COUNT]);
 // 启动控制任务 (水位轮询, 定时, 间歇调制).
 esp_err_t control_start(void);
 
-// 缺水保护生效时开启返回 ESP_ERR_INVALID_STATE. 关闭总是允许.
+// 哪些通道接了雾化片 (位 0 = P1). 没接的通道任何方式都打不开; 正在运行的会立刻关闭.
+void control_set_enabled(uint32_t mask);
+uint32_t control_enabled(void);
+
+// 缺水保护生效时开启返回 ESP_ERR_INVALID_STATE, 通道没有启用返回 ESP_ERR_NOT_ALLOWED.
+// 关闭总是允许. control_all_on 只打开已启用的通道.
 esp_err_t control_set_on(int ch, bool on);
 esp_err_t control_all_on(void);
+// 用户关闭的次数. control_all_on_if 只在次数仍等于 off_count 时打开, 否则不动并返回
+// ESP_ERR_INVALID_VERSION: 准备参数期间用户按了关闭, 不能再打开.
+uint32_t control_off_count(void);
+esp_err_t control_all_on_if(uint32_t off_count);
 void control_all_off(void);
-bool control_any_on(void);
+bool control_any_on(void);   // 自动运行接管的通道处在间歇中也算
 
 // 超范围返回 ESP_ERR_INVALID_ARG. 运行中可以直接改.
 esp_err_t control_set_freq(int ch, uint32_t freq_hz);
@@ -67,6 +79,18 @@ esp_err_t control_set_duty(int ch, uint32_t duty_pct);
 esp_err_t control_set_power(int ch, uint32_t power_pct);
 // 运行中修改时, 从修改的时刻起按新时长重新计时.
 esp_err_t control_set_timer(int ch, uint32_t timer_min);
+
+// 临时改输出频率, 不改保存的参数 (扫频用).
+esp_err_t control_try_freq(int ch, uint32_t freq_hz);
+
+// ---- 自动运行 (automation.c) 接管通道 ----
+// 接管所有已启用的通道. 已经开着的直接接管; 每路的定时从这一刻起计时.
+// 被接管的通道一旦因用户, 定时, 缺水或故障停止, 就退出接管, 自动运行不能再打开它.
+// 用户在间歇时手动打开某一路, 这一路也退出接管, 变成普通的手动开启.
+esp_err_t control_auto_begin(void);             // 返回值同 control_set_on
+void control_auto_drive(bool on);               // 打开或暂停所有仍被接管的通道
+void control_auto_end(void);                    // 关闭并放开所有被接管的通道
+uint32_t control_auto_members(void);            // 仍被接管的通道
 
 // 缺水保护开关. 上电默认开, 不保存.
 void control_set_guard(bool enable);

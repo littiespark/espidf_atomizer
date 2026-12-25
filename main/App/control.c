@@ -4,6 +4,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "event_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -22,7 +23,8 @@ _Static_assert(CONFIG_FREERTOS_HZ == 1000, "control.c needs CONFIG_FREERTOS_HZ=1
 
 typedef struct {
     control_params_t params;
-    bool on;                // 用户要求开启
+    bool on;                // 用户或自动运行要求开启
+    bool member;            // 被自动运行接管
     bool gate;              // 已经放开 PWM 输出
     int64_t start_us;       // 这个时刻之后才允许输出 (全部开启时错开)
     int64_t deadline_us;    // 定时到期时刻; 0 = 不定时
@@ -31,6 +33,8 @@ typedef struct {
 
 static channel_t s_ch[BOARD_CH_COUNT];
 static SemaphoreHandle_t s_lock;
+static uint32_t s_enabled = BOARD_DEFAULT_CH_MASK;
+static uint32_t s_off_count;
 static uint32_t s_generation;
 static uint32_t s_trip_count;
 static int64_t s_last_trip_ms = -1;
@@ -77,6 +81,7 @@ const char *control_stop_name(control_stop_t reason)
     case CONTROL_STOP_TIMER: return "timer";
     case CONTROL_STOP_WATER: return "water";
     case CONTROL_STOP_FAULT: return "fault";
+    case CONTROL_STOP_AUTO:  return "auto";
     default:                 return "none";
     }
 }
@@ -88,9 +93,17 @@ static void stop_locked(int ch, control_stop_t reason)
     if (atomizer_set_on(ch, false) == ESP_OK) {
         c->gate = false;
     }
+    if (c->on || (c->member && reason != CONTROL_STOP_AUTO)) {
+        event_log_add(EV_OFF, ch, reason);
+    }
     c->on = false;
-    c->deadline_us = 0;
     c->reason = reason;
+    if (reason != CONTROL_STOP_AUTO) {
+        c->member = false;
+    }
+    if (!c->member) {
+        c->deadline_us = 0;         // 自动运行的间歇不清: 定时按接管的时刻算
+    }
 }
 
 static int64_t deadline_from(int64_t start_us, uint32_t timer_min)
@@ -104,7 +117,10 @@ static void start_locked(int ch, int64_t start_us)
     c->on = true;
     c->reason = CONTROL_STOP_NONE;
     c->start_us = start_us;
-    c->deadline_us = deadline_from(start_us, c->params.timer_min);
+    if (!c->member) {
+        c->deadline_us = deadline_from(start_us, c->params.timer_min);
+    }
+    event_log_add(EV_ON, ch, c->member);
 }
 
 // 间歇调制: 一个周期内前 power% 的时间输出. 各路的窗口错开 周期/通道数.
@@ -136,7 +152,7 @@ static void tick(void)
     if (blocked()) {
         bool tripped = false;
         for (int i = 0; i < BOARD_CH_COUNT; i++) {
-            if (s_ch[i].on) {
+            if (s_ch[i].on || s_ch[i].member) {
                 stop_locked(i, CONTROL_STOP_WATER);
                 tripped = true;
             }
@@ -148,7 +164,7 @@ static void tick(void)
     }
     for (int i = 0; i < BOARD_CH_COUNT; i++) {
         channel_t *c = &s_ch[i];
-        if (c->on && c->deadline_us && now_us >= c->deadline_us) {
+        if ((c->on || c->member) && c->deadline_us && now_us >= c->deadline_us) {
             stop_locked(i, CONTROL_STOP_TIMER);
             ESP_LOGI(TAG, "P%d 定时结束", i + 1);
         }
@@ -221,31 +237,60 @@ esp_err_t control_set_on(int ch, bool on)
     esp_err_t err = ESP_OK;
     lock();
     if (!on) {
+        s_off_count++;
         stop_locked(ch, CONTROL_STOP_USER);
     } else if (blocked()) {
         err = ESP_ERR_INVALID_STATE;
+    } else if (!(s_enabled & 1u << ch)) {
+        err = ESP_ERR_NOT_ALLOWED;
     } else if (!s_ch[ch].on) {
+        s_ch[ch].member = false;
         start_locked(ch, esp_timer_get_time());
     }
     unlock();
     return err;
 }
 
-esp_err_t control_all_on(void)
+static esp_err_t all_on_locked(void)
 {
     esp_err_t err = ESP_OK;
-    lock();
     if (blocked()) {
         err = ESP_ERR_INVALID_STATE;
+    } else if (s_enabled == 0) {
+        err = ESP_ERR_NOT_ALLOWED;
     } else {
         const int64_t now_us = esp_timer_get_time();
         int order = 0;
         for (int i = 0; i < BOARD_CH_COUNT; i++) {
-            if (!s_ch[i].on) {
+            if (!s_ch[i].on && (s_enabled & 1u << i)) {
+                s_ch[i].member = false;
                 start_locked(i, now_us + (int64_t)BOARD_START_STAGGER_MS * 1000 * order++);
             }
         }
     }
+    return err;
+}
+
+esp_err_t control_all_on(void)
+{
+    lock();
+    const esp_err_t err = all_on_locked();
+    unlock();
+    return err;
+}
+
+uint32_t control_off_count(void)
+{
+    lock();
+    const uint32_t count = s_off_count;
+    unlock();
+    return count;
+}
+
+esp_err_t control_all_on_if(uint32_t off_count)
+{
+    lock();
+    const esp_err_t err = s_off_count == off_count ? all_on_locked() : ESP_ERR_INVALID_VERSION;
     unlock();
     return err;
 }
@@ -253,6 +298,7 @@ esp_err_t control_all_on(void)
 void control_all_off(void)
 {
     lock();
+    s_off_count++;
     for (int i = 0; i < BOARD_CH_COUNT; i++) {
         stop_locked(i, CONTROL_STOP_USER);
     }
@@ -264,7 +310,7 @@ bool control_any_on(void)
     bool any = false;
     lock();
     for (int i = 0; i < BOARD_CH_COUNT; i++) {
-        any |= s_ch[i].on;
+        any |= s_ch[i].on || s_ch[i].member;
     }
     unlock();
     return any;
@@ -324,7 +370,7 @@ esp_err_t control_set_timer(int ch, uint32_t timer_min)
     if (c->params.timer_min != timer_min) {
         c->params.timer_min = timer_min;
         s_generation++;
-        if (c->on) {
+        if (c->on || c->member) {
             c->deadline_us = deadline_from(esp_timer_get_time(), timer_min);
         }
     }
@@ -332,9 +378,107 @@ esp_err_t control_set_timer(int ch, uint32_t timer_min)
     return ESP_OK;
 }
 
+esp_err_t control_try_freq(int ch, uint32_t freq_hz)
+{
+    if (!valid_ch(ch) || freq_hz < BOARD_MIN_FREQ_HZ || freq_hz > BOARD_MAX_FREQ_HZ) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    lock();
+    const esp_err_t err = atomizer_set_freq(ch, freq_hz);
+    unlock();
+    return err;
+}
+
+void control_set_enabled(uint32_t mask)
+{
+    lock();
+    s_enabled = mask & ((1u << BOARD_CH_COUNT) - 1);
+    for (int i = 0; i < BOARD_CH_COUNT; i++) {
+        if (!(s_enabled & 1u << i) && (s_ch[i].on || s_ch[i].member)) {
+            stop_locked(i, CONTROL_STOP_USER);
+        }
+    }
+    unlock();
+}
+
+uint32_t control_enabled(void)
+{
+    lock();
+    const uint32_t mask = s_enabled;
+    unlock();
+    return mask;
+}
+
+esp_err_t control_auto_begin(void)
+{
+    esp_err_t err = ESP_OK;
+    lock();
+    if (blocked()) {
+        err = ESP_ERR_INVALID_STATE;
+    } else if (s_enabled == 0) {
+        err = ESP_ERR_NOT_ALLOWED;
+    } else {
+        const int64_t now_us = esp_timer_get_time();
+        for (int i = 0; i < BOARD_CH_COUNT; i++) {
+            if (s_enabled & 1u << i) {
+                s_ch[i].member = true;
+                s_ch[i].reason = CONTROL_STOP_NONE;
+                s_ch[i].deadline_us = deadline_from(now_us, s_ch[i].params.timer_min);
+            }
+        }
+    }
+    unlock();
+    return err;
+}
+
+void control_auto_drive(bool on)
+{
+    lock();
+    const int64_t now_us = esp_timer_get_time();
+    int order = 0;
+    for (int i = 0; i < BOARD_CH_COUNT; i++) {
+        if (!s_ch[i].member || s_ch[i].on == on) {
+            continue;
+        }
+        if (!on) {
+            stop_locked(i, CONTROL_STOP_AUTO);
+        } else if (!blocked()) {
+            start_locked(i, now_us + (int64_t)BOARD_START_STAGGER_MS * 1000 * order++);
+        }
+    }
+    unlock();
+}
+
+void control_auto_end(void)
+{
+    lock();
+    for (int i = 0; i < BOARD_CH_COUNT; i++) {
+        if (s_ch[i].member) {
+            stop_locked(i, CONTROL_STOP_AUTO);
+            s_ch[i].member = false;
+            s_ch[i].deadline_us = 0;
+        }
+    }
+    unlock();
+}
+
+uint32_t control_auto_members(void)
+{
+    uint32_t mask = 0;
+    lock();
+    for (int i = 0; i < BOARD_CH_COUNT; i++) {
+        mask |= s_ch[i].member ? 1u << i : 0;
+    }
+    unlock();
+    return mask;
+}
+
 void control_set_guard(bool enable)
 {
     // 重新启用且此时缺水: 控制任务在下一个节拍 (1 ms 内) 停掉四路.
+    if (water_guard() != enable) {
+        event_log_add(EV_GUARD, -1, enable);
+    }
     water_set_guard(enable);
     ESP_LOGW(TAG, "缺水保护: %s", enable ? "开" : "关");
 }
@@ -347,12 +491,14 @@ void control_get_status(control_status_t *out)
         const channel_t *c = &s_ch[i];
         control_channel_t *o = &out->ch[i];
         o->on = c->on;
+        o->enabled = (s_enabled & 1u << i) != 0;
+        o->automatic = c->member;
         o->output = c->gate;
         o->params = c->params;
         o->freq_actual_hz = atomizer_get(i).freq_hz;
         o->stop_reason = c->reason;
         o->remaining_s = 0;
-        if (c->on && c->deadline_us > now_us) {
+        if ((c->on || c->member) && c->deadline_us > now_us) {
             o->remaining_s = (uint32_t)((c->deadline_us - now_us + 999999) / 1000000);
         }
     }

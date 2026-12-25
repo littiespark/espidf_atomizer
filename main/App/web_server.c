@@ -1,12 +1,14 @@
 #include "web_server.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 #include "auth.h"
+#include "automation.h"
 #include "board.h"
 #include "cJSON.h"
 #include "control.h"
@@ -23,10 +25,13 @@
 #include "esp_partition.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "event_log.h"
 #include "led.h"
 #include "lwip/sockets.h"
 #include "sdkconfig.h"
+#include "sensor.h"
 #include "settings_store.h"
+#include "timekeeper.h"
 #include "wifi_manager.h"
 #if CONFIG_SPIRAM
 #include "esp_psram.h"
@@ -355,7 +360,7 @@ static field_t get_string(const cJSON *obj, const char *key, size_t max_len, cha
 static const char *channel_state(const control_channel_t *c, bool blocked)
 {
     if (!c->on) {
-        return blocked ? "blocked" : "off";
+        return !c->enabled ? "disabled" : blocked ? "blocked" : c->automatic ? "resting" : "off";
     }
     return c->params.power_pct == 0 ? "zero_power" : "running";
 }
@@ -370,6 +375,8 @@ static cJSON *channel_json(const control_status_t *st, int ch)
     cJSON_AddStringToObject(o, "name", name);
     cJSON_AddNumberToObject(o, "gpio", s_gpios[ch]);
     cJSON_AddBoolToObject(o, "on", c->on);
+    cJSON_AddBoolToObject(o, "enabled", c->enabled);
+    cJSON_AddBoolToObject(o, "automatic", c->automatic);
     cJSON_AddBoolToObject(o, "output", c->output);
     cJSON_AddStringToObject(o, "state", channel_state(c, st->blocked));
     cJSON_AddNumberToObject(o, "freq_hz", c->params.freq_hz);
@@ -500,6 +507,87 @@ static const char *reset_reason_text(esp_reset_reason_t reason)
     }
 }
 
+static cJSON *sensor_json(void)
+{
+    sensor_reading_t r;
+    sensor_get(&r);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "model", sensor_model_name(r.model));
+    cJSON_AddBoolToObject(o, "valid", r.valid);
+    if (r.valid) {
+        cJSON_AddNumberToObject(o, "temp_c", (double)lroundf(r.temp_c * 10.0f) / 10.0);
+        cJSON_AddNumberToObject(o, "rh_pct", (double)lroundf(r.rh_pct * 10.0f) / 10.0);
+    } else {
+        cJSON_AddNullToObject(o, "temp_c");
+        cJSON_AddNullToObject(o, "rh_pct");
+    }
+    return o;
+}
+
+static cJSON *clock_json(void)
+{
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "source", timekeeper_source_name());
+    cJSON_AddNumberToObject(o, "epoch", (double)timekeeper_epoch());
+    return o;
+}
+
+static cJSON *auto_json(void)
+{
+    automation_status_t a;
+    automation_get_status(&a);
+    const auto_config_t *c = &a.config;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "mode", automation_mode_name(a.mode));
+    cJSON_AddStringToObject(o, "phase", automation_phase_name(a.phase));
+    cJSON_AddStringToObject(o, "last_end", automation_end_name(a.last_end));
+    cJSON_AddNumberToObject(o, "phase_left_s", a.phase_left_s);
+    cJSON_AddNumberToObject(o, "ends_in_s", a.ends_in_s);
+    cJSON_AddNumberToObject(o, "channels", c->channels);
+    cJSON_AddNumberToObject(o, "target_rh", c->target_rh);
+    cJSON_AddNumberToObject(o, "hyst_rh", c->hyst_rh);
+    cJSON_AddNumberToObject(o, "cycle_on_min", c->cycle_on_min);
+    cJSON_AddNumberToObject(o, "cycle_off_min", c->cycle_off_min);
+    cJSON_AddNumberToObject(o, "clean_hours", c->clean_hours);
+    cJSON_AddBoolToObject(o, "save_failed", a.save_failed);
+    cJSON_AddBoolToObject(o, "schedule_on", a.schedule_on);
+    cJSON *slots = cJSON_AddArrayToObject(o, "slots");
+    for (int i = 0; i < AUTO_SLOT_COUNT; i++) {
+        const auto_slot_t *s = &c->slot[i];
+        cJSON *j = cJSON_CreateObject();
+        cJSON_AddBoolToObject(j, "on", s->on);
+        cJSON_AddStringToObject(j, "mode", automation_mode_name((auto_mode_t)s->mode));
+        cJSON_AddNumberToObject(j, "days", s->days);
+        cJSON_AddNumberToObject(j, "start_min", s->start_min);
+        cJSON_AddNumberToObject(j, "end_min", s->end_min);
+        cJSON_AddItemToArray(slots, j);
+    }
+    cJSON *presets = cJSON_AddArrayToObject(o, "presets");
+    for (int i = 0; i < AUTO_PRESET_COUNT; i++) {
+        cJSON *row = cJSON_CreateArray();
+        for (int ch = 0; ch < BOARD_CH_COUNT; ch++) {
+            const auto_preset_t *p = &a.preset[i][ch];
+            cJSON *j = cJSON_CreateObject();
+            cJSON_AddNumberToObject(j, "duty_pct", p->duty_pct);
+            cJSON_AddNumberToObject(j, "power_pct", p->power_pct);
+            cJSON_AddNumberToObject(j, "timer_min", p->timer_min);
+            cJSON_AddItemToArray(row, j);
+        }
+        cJSON_AddItemToArray(presets, row);
+    }
+    cJSON *used = cJSON_AddArrayToObject(o, "used_s");
+    for (int ch = 0; ch < BOARD_CH_COUNT; ch++) {
+        cJSON_AddItemToArray(used, cJSON_CreateNumber(a.used_s[ch]));
+    }
+    cJSON *sweep = cJSON_AddObjectToObject(o, "sweep");
+    cJSON_AddBoolToObject(sweep, "active", a.sweep.active);
+    cJSON_AddNumberToObject(sweep, "ch", a.sweep.ch);
+    cJSON_AddNumberToObject(sweep, "freq_hz", a.sweep.freq_hz);
+    cJSON_AddNumberToObject(sweep, "from_hz", a.sweep.from_hz);
+    cJSON_AddNumberToObject(sweep, "to_hz", a.sweep.to_hz);
+    return o;
+}
+
 static cJSON *memory_json(void)
 {
     cJSON *o = cJSON_CreateObject();
@@ -575,6 +663,10 @@ static esp_err_t get_status(httpd_req_t *req)
     cJSON_AddItemToObject(root, "water", water_json(&st));
     cJSON_AddItemToObject(root, "led", led_json(st.blocked));
     cJSON_AddItemToObject(root, "wifi", wifi_json());
+    cJSON_AddItemToObject(root, "sensor", sensor_json());
+    cJSON_AddItemToObject(root, "clock", clock_json());
+    cJSON_AddItemToObject(root, "auto", auto_json());
+    cJSON_AddNumberToObject(root, "event_seq", event_log_seq());
     cJSON_AddItemToObject(root, "sys", memory_json());
     cJSON_AddStringToObject(root, "save", settings_state_name(settings_state()));
     // 这个连接做修改时要不要管理口令 (从热点进来的不用).
@@ -670,11 +762,67 @@ static esp_err_t get_scan_results(httpd_req_t *req)
     return send_json(req, ST_200, root);
 }
 
+// 事件的 arg 换成有意义的名字.
+static const char *event_detail(const event_t *e)
+{
+    switch (e->type) {
+    case EV_BOOT:       return reset_reason_text((esp_reset_reason_t)e->arg);
+    case EV_OFF:        return control_stop_name((control_stop_t)e->arg);
+    case EV_AUTO_START: return automation_mode_name((auto_mode_t)e->arg);
+    case EV_AUTO_END:   return automation_end_name((auto_end_t)e->arg);
+    default:            return "";
+    }
+}
+
+static esp_err_t get_events(httpd_req_t *req)
+{
+    static event_t list[EVENT_LOG_SIZE];    // HTTP 服务只有一个任务, 不会重入
+    if (!api_guard(req, false)) {
+        return ESP_OK;
+    }
+    const int count = event_log_get(list, EVENT_LOG_SIZE);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON *arr = cJSON_AddArrayToObject(root, "events");
+    for (int i = 0; i < count; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "seq", list[i].seq);
+        cJSON_AddNumberToObject(o, "uptime_s", list[i].uptime_s);
+        cJSON_AddStringToObject(o, "type", event_log_type_name(list[i].type));
+        cJSON_AddNumberToObject(o, "ch", list[i].ch);
+        cJSON_AddNumberToObject(o, "arg", list[i].arg);
+        cJSON_AddStringToObject(o, "detail", event_detail(&list[i]));
+        cJSON_AddItemToArray(arr, o);
+    }
+    return send_json(req, ST_200, root);
+}
+
 // ---- POST ------------------------------------------------------------------
 
 static esp_err_t send_water_blocked(httpd_req_t *req)
 {
     return send_error(req, ST_409, "water_low", "缺水或探头开路, 缺水保护已禁止开启. 请加水后重试");
+}
+
+// 开启失败时的应答.
+static esp_err_t send_start_error(httpd_req_t *req, esp_err_t err)
+{
+    switch (err) {
+    case ESP_ERR_INVALID_STATE:
+        return send_water_blocked(req);
+    case ESP_ERR_NOT_ALLOWED:
+        return send_error(req, ST_409, "not_enabled", "通道没有标记为已接雾化片, 不能开启");
+    case ESP_ERR_NOT_FOUND:
+        return send_error(req, ST_409, "no_sensor", "没有读到温湿度传感器, 不能启动恒湿");
+    case ESP_ERR_INVALID_VERSION:
+        return send_error(req, ST_409, "stopped", "启动过程中有人按了关闭, 没有打开");
+    case ESP_ERR_NOT_SUPPORTED:
+        return send_error(req, ST_409, "auto_running", "请先停止自动运行");
+    case ESP_ERR_INVALID_ARG:
+        return send_error(req, ST_400, "bad_value", "参数超范围");
+    default:
+        return send_error(req, ST_500, "driver_error", "开启失败");
+    }
 }
 
 // {"ch":0, "on":true, "freq_hz":108000, "duty_pct":30, "power_pct":75, "timer_min":10}
@@ -745,11 +893,8 @@ static esp_err_t post_channel(httpd_req_t *req)
     }
     if (f_on == FIELD_OK && on) {
         err = control_set_on(ch, true);
-        if (err == ESP_ERR_INVALID_STATE) {
-            return send_water_blocked(req);
-        }
         if (err != ESP_OK) {
-            return send_error(req, ST_500, "driver_error", "开启失败");
+            return send_start_error(req, err);
         }
     }
     control_status_t st;
@@ -779,10 +924,238 @@ static esp_err_t post_channels_all(httpd_req_t *req)
     }
     if (!on) {
         control_all_off();
-    } else if (control_all_on() != ESP_OK) {
-        return send_water_blocked(req);
+    } else {
+        const esp_err_t err = control_all_on();
+        if (err != ESP_OK) {
+            return send_start_error(req, err);
+        }
     }
     return send_ok(req, ST_200);
+}
+
+// ---- 自动运行 ----
+
+// {"mode":"humidity" | "cycle" | "off"}
+static esp_err_t post_auto_run(httpd_req_t *req)
+{
+    if (!api_guard(req, true)) {
+        return ESP_OK;
+    }
+    char buf[BODY_MAX + 1];
+    cJSON *body = read_json(req, buf);
+    if (!body) {
+        return ESP_OK;
+    }
+    char name[12] = "";
+    const field_t f = get_string(body, "mode", sizeof(name) - 1, name);
+    cJSON_Delete(body);
+    const auto_mode_t mode = automation_mode_from_name(name);
+    if (f != FIELD_OK || (mode != AUTO_OFF && mode != AUTO_HUMIDITY && mode != AUTO_CYCLE)) {
+        return send_error(req, ST_400, "bad_mode", "mode 必须是 humidity, cycle 或 off");
+    }
+    if (mode == AUTO_OFF) {
+        automation_stop();
+        return send_ok(req, ST_200);
+    }
+    const esp_err_t err = automation_run(mode);
+    return err == ESP_OK ? send_ok(req, ST_200) : send_start_error(req, err);
+}
+
+// 改动设置里给出的项, 没给的保持不变:
+// {"channels":1, "target_rh":55, "hyst_rh":3, "cycle_on_min":5, "cycle_off_min":10, "clean_hours":20}
+static esp_err_t post_auto_config(httpd_req_t *req)
+{
+    if (!api_guard(req, true)) {
+        return ESP_OK;
+    }
+    char buf[BODY_MAX + 1];
+    cJSON *body = read_json(req, buf);
+    if (!body) {
+        return ESP_OK;
+    }
+    automation_status_t a;
+    automation_get_status(&a);
+    auto_config_t c = a.config;
+    static const struct {
+        const char *key;
+        long min;
+        long max;
+    } items[] = {
+        { "channels", 0, (1 << BOARD_CH_COUNT) - 1 },
+        { "target_rh", AUTO_RH_MIN, AUTO_RH_MAX },
+        { "hyst_rh", AUTO_HYST_MIN, AUTO_HYST_MAX },
+        { "cycle_on_min", 1, AUTO_CYCLE_MAX_MIN },
+        { "cycle_off_min", 1, AUTO_CYCLE_MAX_MIN },
+        { "clean_hours", 0, AUTO_CLEAN_MAX_H },
+    };
+    long v[6] = { c.channels, c.target_rh, c.hyst_rh, c.cycle_on_min, c.cycle_off_min, c.clean_hours };
+    int given = 0;
+    bool bad = false;
+    for (int i = 0; i < 6; i++) {
+        const field_t f = get_int(body, items[i].key, items[i].min, items[i].max, &v[i]);
+        given += f == FIELD_OK;
+        bad |= f == FIELD_BAD;
+    }
+    cJSON_Delete(body);
+    if (bad || given == 0) {
+        return send_error(req, ST_400, "bad_value", bad ? "参数超范围" : "没有要修改的项");
+    }
+    c.channels = (uint8_t)v[0];
+    c.target_rh = (uint8_t)v[1];
+    c.hyst_rh = (uint8_t)v[2];
+    c.cycle_on_min = (uint16_t)v[3];
+    c.cycle_off_min = (uint16_t)v[4];
+    c.clean_hours = (uint16_t)v[5];
+    return automation_set_config(&c) == ESP_OK ? send_ok(req, ST_200)
+                                               : send_error(req, ST_400, "bad_value", "参数超范围");
+}
+
+// 总开关 {"enabled":true}, 或者改一条:
+// {"index":0, "on":true, "mode":"cycle", "days":127, "start_min":480, "end_min":540}
+static esp_err_t post_auto_schedule(httpd_req_t *req)
+{
+    if (!api_guard(req, true)) {
+        return ESP_OK;
+    }
+    char buf[BODY_MAX + 1];
+    cJSON *body = read_json(req, buf);
+    if (!body) {
+        return ESP_OK;
+    }
+    bool enabled = false, on = false;
+    long index = 0, days = 0, start = 0, end = 0;
+    char name[12] = "";
+    const field_t f_enabled = get_bool(body, "enabled", &enabled);
+    const bool slot_ok = get_int(body, "index", 0, AUTO_SLOT_COUNT - 1, &index) == FIELD_OK &&
+                         get_bool(body, "on", &on) == FIELD_OK &&
+                         get_string(body, "mode", sizeof(name) - 1, name) == FIELD_OK &&
+                         get_int(body, "days", 1, 0x7F, &days) == FIELD_OK &&
+                         get_int(body, "start_min", 0, 1439, &start) == FIELD_OK &&
+                         get_int(body, "end_min", 0, 1439, &end) == FIELD_OK;
+    cJSON_Delete(body);
+    if (f_enabled == FIELD_OK) {
+        automation_set_schedule(enabled);
+        return send_ok(req, ST_200);
+    }
+    if (f_enabled == FIELD_BAD || !slot_ok) {
+        return send_error(req, ST_400, "bad_slot", "计划的内容不完整或超范围, 至少选一天");
+    }
+    automation_status_t a;
+    automation_get_status(&a);
+    auto_config_t c = a.config;
+    c.slot[index] = (auto_slot_t) {
+        .on = on, .mode = (uint8_t)automation_mode_from_name(name), .days = (uint8_t)days,
+        .start_min = (uint16_t)start, .end_min = (uint16_t)end,
+    };
+    return automation_set_config(&c) == ESP_OK
+               ? send_ok(req, ST_200)
+               : send_error(req, ST_400, "bad_slot", "开始和结束时间不能相同, 模式必须有效");
+}
+
+// {"index":0, "action":"start" | "save"}
+static esp_err_t post_preset(httpd_req_t *req)
+{
+    if (!api_guard(req, true)) {
+        return ESP_OK;
+    }
+    char buf[BODY_MAX + 1];
+    cJSON *body = read_json(req, buf);
+    if (!body) {
+        return ESP_OK;
+    }
+    long index = 0;
+    char action[8] = "";
+    const field_t f_index = get_int(body, "index", 0, AUTO_PRESET_COUNT - 1, &index);
+    const field_t f_action = get_string(body, "action", sizeof(action) - 1, action);
+    cJSON_Delete(body);
+    const bool save = strcmp(action, "save") == 0;
+    if (f_index != FIELD_OK || f_action != FIELD_OK || (!save && strcmp(action, "start") != 0)) {
+        return send_error(req, ST_400, "bad_preset", "index 应为 0~2, action 应为 start 或 save");
+    }
+    const esp_err_t err = save ? automation_preset_save(index) : automation_preset_start(index);
+    return err == ESP_OK ? send_ok(req, ST_200) : send_start_error(req, err);
+}
+
+// {"ch":0}
+static esp_err_t post_cleaned(httpd_req_t *req)
+{
+    if (!api_guard(req, true)) {
+        return ESP_OK;
+    }
+    char buf[BODY_MAX + 1];
+    cJSON *body = read_json(req, buf);
+    if (!body) {
+        return ESP_OK;
+    }
+    long ch = 0;
+    const field_t f = get_int(body, "ch", 0, BOARD_CH_COUNT - 1, &ch);
+    cJSON_Delete(body);
+    if (f != FIELD_OK) {
+        return send_error(req, ST_400, "bad_channel", "ch 必填, 取值 0~3");
+    }
+    return automation_cleaned(ch) == ESP_OK
+               ? send_ok(req, ST_200)
+               : send_error(req, ST_500, "save_failed", "计时已清零, 但没有保存成功");
+}
+
+// {"action":"start", "ch":0, "from_hz":100000, "to_hz":120000, "step_hz":1000, "dwell_ms":3000}
+// {"action":"mark"}  存下正在试的频率       {"action":"stop"}  放弃, 恢复原频率
+static esp_err_t post_sweep(httpd_req_t *req)
+{
+    if (!api_guard(req, true)) {
+        return ESP_OK;
+    }
+    char buf[BODY_MAX + 1];
+    cJSON *body = read_json(req, buf);
+    if (!body) {
+        return ESP_OK;
+    }
+    char action[8] = "";
+    long ch = 0, from = 0, to = 0, step = 0, dwell = 0;
+    const field_t f_action = get_string(body, "action", sizeof(action) - 1, action);
+    const bool args_ok = get_int(body, "ch", 0, BOARD_CH_COUNT - 1, &ch) == FIELD_OK &&
+                         get_int(body, "from_hz", BOARD_MIN_FREQ_HZ, BOARD_MAX_FREQ_HZ, &from) == FIELD_OK &&
+                         get_int(body, "to_hz", BOARD_MIN_FREQ_HZ, BOARD_MAX_FREQ_HZ, &to) == FIELD_OK &&
+                         get_int(body, "step_hz", 100, 5000, &step) == FIELD_OK &&
+                         get_int(body, "dwell_ms", 1000, 10000, &dwell) == FIELD_OK;
+    cJSON_Delete(body);
+    if (f_action == FIELD_OK && strcmp(action, "start") == 0) {
+        if (!args_ok) {
+            return send_error(req, ST_400, "bad_value", "扫频参数不完整或超范围");
+        }
+        const esp_err_t err = automation_sweep_start(ch, from, to, step, dwell);
+        return err == ESP_OK ? send_ok(req, ST_200) : send_start_error(req, err);
+    }
+    const bool mark = strcmp(action, "mark") == 0;
+    if (f_action != FIELD_OK || (!mark && strcmp(action, "stop") != 0)) {
+        return send_error(req, ST_400, "bad_action", "action 应为 start, mark 或 stop");
+    }
+    return automation_sweep_end(mark) == ESP_OK
+               ? send_ok(req, ST_200)
+               : send_error(req, ST_409, "not_sweeping", "扫频已经结束, 没有可以保存的频率");
+}
+
+// {"epoch":1782345600}  网页用手机的时间给设备校时. 已经有网络时间时不改, 也算成功.
+static esp_err_t post_clock(httpd_req_t *req)
+{
+    if (!api_guard(req, true)) {
+        return ESP_OK;
+    }
+    char buf[BODY_MAX + 1];
+    cJSON *body = read_json(req, buf);
+    if (!body) {
+        return ESP_OK;
+    }
+    long epoch = 0;
+    const field_t f = get_int(body, "epoch", 1767225600L, 2147483647L, &epoch);     // 2026 年起
+    cJSON_Delete(body);
+    if (f != FIELD_OK) {
+        return send_error(req, ST_400, "bad_time", "时间无效");
+    }
+    const esp_err_t err = timekeeper_set(epoch);
+    return err == ESP_OK || err == ESP_ERR_INVALID_STATE
+               ? send_ok(req, ST_200)
+               : send_error(req, ST_500, "time_failed", "校时失败");
 }
 
 // {"enabled":true} 或 {"enabled":false,"confirm":true}
@@ -869,15 +1242,13 @@ static esp_err_t post_led(httpd_req_t *req)
         return send_error(req, ST_400, "no_change", "没有要修改的项");
     }
 
-    const esp_err_t err = led_set(&cfg);        // 立即生效, 并由灯光模块自己保存
-    if (err == ESP_ERR_INVALID_ARG) {
+    if (led_set(&cfg) != ESP_OK) {              // 立即生效, 稍后由灯光模块自己保存
         return send_error(req, ST_400, "bad_led", "灯光参数超范围");
     }
     control_status_t st;
     control_get_status(&st);
     cJSON *root = led_json(st.blocked);
     cJSON_AddBoolToObject(root, "ok", true);
-    cJSON_AddBoolToObject(root, "saved", err == ESP_OK);    // false: 已生效但保存失败, 重启后丢失
     return send_json(req, ST_200, root);
 }
 
@@ -1070,6 +1441,7 @@ static esp_err_t post_ota(httpd_req_t *req)
     }
 
     // 写 Flash 期间控制任务的节拍会被拖慢, 所以先把四路关掉. 升级完会重启, 重启后本来也是全关.
+    automation_shutdown();                  // 上传期间计划也不能启动雾化
     control_all_off();
     ESP_LOGW(TAG, "开始无线升级: %u 字节 -> 分区 %s", (unsigned)total, part->label);
 
@@ -1234,6 +1606,14 @@ esp_err_t web_server_start(void)
         { .uri = "/api/wifi/scan", .method = HTTP_POST, .handler = post_wifi_scan },
         { .uri = "/api/wifi/connect", .method = HTTP_POST, .handler = post_wifi_connect },
         { .uri = "/api/wifi/clear", .method = HTTP_POST, .handler = post_wifi_clear },
+        { .uri = "/api/events", .method = HTTP_GET, .handler = get_events },
+        { .uri = "/api/auto/run", .method = HTTP_POST, .handler = post_auto_run },
+        { .uri = "/api/auto/config", .method = HTTP_POST, .handler = post_auto_config },
+        { .uri = "/api/auto/schedule", .method = HTTP_POST, .handler = post_auto_schedule },
+        { .uri = "/api/preset", .method = HTTP_POST, .handler = post_preset },
+        { .uri = "/api/cleaned", .method = HTTP_POST, .handler = post_cleaned },
+        { .uri = "/api/sweep", .method = HTTP_POST, .handler = post_sweep },
+        { .uri = "/api/clock", .method = HTTP_POST, .handler = post_clock },
         { .uri = "/api/ota", .method = HTTP_POST, .handler = post_ota },
         // 放在最后: 上面都不匹配的 GET.
         { .uri = "/*", .method = HTTP_GET, .handler = get_static },

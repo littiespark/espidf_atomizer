@@ -6,11 +6,13 @@
 #include <string.h>
 
 #include "auth.h"
+#include "automation.h"
 #include "board.h"
 #include "control.h"
 #include "esp_check.h"
 #include "esp_console.h"
 #include "led.h"
+#include "sensor.h"
 #include "settings_store.h"
 #include "wifi_manager.h"
 
@@ -53,6 +55,7 @@ static const char *stop_text(control_stop_t reason)
     case CONTROL_STOP_TIMER: return "定时结束";
     case CONTROL_STOP_WATER: return "缺水停机";
     case CONTROL_STOP_FAULT: return "驱动错误";
+    case CONTROL_STOP_AUTO:  return "自动暂停";
     default:                 return "-";
     }
 }
@@ -86,6 +89,8 @@ static esp_err_t turn_on(int first, int last)
     const esp_err_t err = first == last ? control_set_on(first, true) : control_all_on();
     if (err == ESP_ERR_INVALID_STATE) {
         printf("缺水或探头开路, 没有打开. 没装探头时可用 guard off 关闭保护\n");
+    } else if (err == ESP_ERR_NOT_ALLOWED) {
+        printf("这一路没有标记为已接雾化片, 没有打开. 接好后在网页的雾化控制页启用\n");
     }
     return err;
 }
@@ -222,7 +227,7 @@ static int cmd_led(int argc, char **argv)
         return 1;
     }
     if (argc > 1 && led_set(&cfg) != ESP_OK) {
-        printf("灯光已切换, 但保存失败, 重启后会丢失\n");
+        printf("灯光参数无效, 没有切换\n");
     }
     printf("灯光 %s, 颜色 %06" PRIX32 ", 亮度 %" PRIu32 "\n",
            led_mode_name((led_mode_t)cfg.mode), cfg.color, cfg.brightness);
@@ -290,6 +295,49 @@ static int cmd_admin(int argc, char **argv)
     return 0;
 }
 
+static int cmd_sensor(int argc, char **argv)
+{
+    sensor_reading_t r;
+    sensor_get(&r);
+    if (r.valid) {
+        printf("%s: %.1f C, %.1f %%RH\n", sensor_model_name(r.model), (double)r.temp_c,
+               (double)r.rh_pct);
+    } else {
+        printf("没有读到温湿度传感器. 接线: 红 GPIO%d, 黑 GPIO%d, 白 GPIO%d, 黄 GPIO%d\n",
+               BOARD_SENSOR_VCC_GPIO, BOARD_SENSOR_GND_GPIO, BOARD_SENSOR_SDA_GPIO,
+               BOARD_SENSOR_SCL_GPIO);
+    }
+    return 0;
+}
+
+static int cmd_auto(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "off") == 0) {
+        automation_stop();
+    } else if (argc == 2) {
+        const auto_mode_t mode = strcmp(argv[1], "humidity") == 0 ? AUTO_HUMIDITY
+                                 : strcmp(argv[1], "cycle") == 0  ? AUTO_CYCLE
+                                                                  : AUTO_OFF;
+        if (mode == AUTO_OFF) {
+            printf("用法: auto | auto <humidity|cycle|off>\n");
+            return 1;
+        }
+        const esp_err_t err = automation_run(mode);
+        if (err != ESP_OK) {
+            printf("%s\n", err == ESP_ERR_INVALID_STATE ? "缺水或探头开路, 没有启动"
+                           : err == ESP_ERR_NOT_FOUND    ? "没有读到温湿度传感器, 没有启动"
+                                                         : "没有启用的通道, 没有启动");
+            return 1;
+        }
+    }
+    automation_status_t st;
+    automation_get_status(&st);
+    printf("自动运行: %s, 目标湿度 %u%%, 循环 开 %u 分 / 停 %u 分, 每日计划 %s\n",
+           automation_mode_name(st.mode), st.config.target_rh, st.config.cycle_on_min,
+           st.config.cycle_off_min, st.schedule_on ? "开" : "关");
+    return 0;
+}
+
 esp_err_t commands_start(void)
 {
     esp_console_repl_t *repl = NULL;
@@ -308,6 +356,8 @@ esp_err_t commands_start(void)
         { .command = "timer", .help = "定时关闭 (分钟): timer <1-4|all> <0-1440>", .func = cmd_timer },
         { .command = "guard", .help = "缺水保护: guard <on|off>", .func = cmd_guard },
         { .command = "led", .help = "灯光: led <名字> | led color <RRGGBB> | led bright <0-255>", .func = cmd_led },
+        { .command = "sensor", .help = "温湿度读数", .func = cmd_sensor },
+        { .command = "auto", .help = "自动运行: auto | auto <humidity|cycle|off>", .func = cmd_auto },
         { .command = "wifi", .help = "网络状态和热点密码: wifi | wifi clear", .func = cmd_wifi },
         { .command = "admin", .help = "网页管理口令: admin | admin new (换新口令)", .func = cmd_admin },
     };

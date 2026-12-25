@@ -1,4 +1,5 @@
 #include "atomizer.h"
+#include "automation.h"
 #include "board.h"
 #include "commands.h"
 #include "control.h"
@@ -6,11 +7,15 @@
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_system.h"
+#include "event_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "led.h"
 #include "nvs_flash.h"
+#include "sensor.h"
 #include "settings_store.h"
+#include "timekeeper.h"
 #include "water.h"
 #include "web_server.h"
 #include "wifi_manager.h"
@@ -34,7 +39,7 @@ static void button_poll(void)
         } else if (control_all_on() == ESP_OK) {
             ESP_LOGI(TAG, "按键: 全部打开");
         } else {
-            ESP_LOGW(TAG, "按键: 缺水保护生效, 没有打开");
+            ESP_LOGW(TAG, "按键: 没有打开 (缺水保护生效, 或者没有启用的通道)");
         }
     }
 }
@@ -63,6 +68,8 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "雾化控制 %s", esp_app_get_description()->version);
 
+    event_log_add(EV_BOOT, -1, esp_reset_reason());
+
     // 先把四路输出拉低, 再做其他初始化.
     ESP_ERROR_CHECK(atomizer_init());
     ESP_ERROR_CHECK(water_init());
@@ -87,6 +94,10 @@ void app_main(void)
     settings_load(params);
     ESP_ERROR_CHECK(control_init(params));
     ESP_ERROR_CHECK(control_start());
+    // 在串口和按键可用之前读回"已接雾化片"的设置. 自动运行上电后都是停止的.
+    if (automation_start(nvs_err == ESP_OK) != ESP_OK) {
+        ESP_LOGE(TAG, "自动运行启动失败");
+    }
     if (nvs_err == ESP_OK && settings_start() != ESP_OK) {
         ESP_LOGW(TAG, "保存任务启动失败, 雾化参数无法保存");
     }
@@ -95,17 +106,26 @@ void app_main(void)
     if (led_init() != ESP_OK) {
         ESP_LOGW(TAG, "三色灯初始化失败");
     }
+    if (sensor_start() != ESP_OK) {
+        ESP_LOGW(TAG, "温湿度传感器初始化失败");
+    }
     ESP_ERROR_CHECK(commands_start());
 
     // 网络是附加功能: 失败时串口和按键照常可用.
     bool web_ok = false;
     if (nvs_err == ESP_OK) {
         if (wifi_mgr_start() != ESP_OK) {
+            // 网络协议栈可能没有起来, 这时不能启动校时, 否则会崩溃重启.
             ESP_LOGE(TAG, "WiFi 启动失败, 只能用串口和按键控制");
-        } else if (web_server_start() != ESP_OK) {
-            ESP_LOGE(TAG, "网页服务启动失败");
         } else {
-            web_ok = true;
+            if (timekeeper_start() != ESP_OK) {
+                ESP_LOGW(TAG, "网络校时启动失败, 每日计划要先在网页上校时");
+            }
+            if (web_server_start() != ESP_OK) {
+                ESP_LOGE(TAG, "网页服务启动失败");
+            } else {
+                web_ok = true;
+            }
         }
     }
 

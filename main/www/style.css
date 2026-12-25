@@ -102,12 +102,11 @@ a { color: var(--accent); }
   background: transparent; color: var(--text); cursor: pointer; flex: none; }
 .icon-btn:hover { background: var(--off-bg); }
 
-.tabs { max-width: 1088px; margin: 0 16px; display: grid; grid-template-columns: repeat(5, 1fr);
-  background: var(--nav); border-radius: 10px; padding: 0 4px; }
+.tabs { max-width: 1088px; margin: 0 16px; display: grid; grid-template-columns: repeat(6, 1fr);
+  background: var(--nav); border-radius: 10px; }
 .tabs a { min-height: 40px; display: flex; align-items: center; justify-content: center;
   color: var(--nav-text); text-decoration: none; font-size: 14px; font-weight: 700; white-space: nowrap; }
-.tabs a:first-child { justify-content: flex-start; padding-left: 6px; }
-.tabs a:last-child { justify-content: flex-end; padding-right: 6px; }
+.tabs i { font-style: normal; }
 .tabs a.active { color: var(--nav-active); }
 .statusbar { max-width: 1120px; margin: 0 auto; padding: 10px 16px 0; display: flex;
   justify-content: space-between; gap: 12px; }
@@ -271,7 +270,7 @@ a { color: var(--accent); }
 .input, select.input { width: 100%; min-height: 44px; padding: 0 16px; border-radius: 999px;
   border: 1px solid var(--line); background: var(--field); color: var(--text); font: inherit;
   font-weight: 700; font-variant-numeric: tabular-nums; }
-.input:focus, .range:focus-visible, .btn:focus-visible, .pill-btn:focus-visible, .switch:focus-visible,
+.input:focus, .btn:focus-visible, .pill-btn:focus-visible, .switch:focus-visible,
 .icon-btn:focus-visible, .tabs a:focus-visible, .num-box input:focus {
   outline: 2px solid var(--accent); outline-offset: 1px; }
 
@@ -300,6 +299,11 @@ a { color: var(--accent); }
 .range::-moz-range-thumb { width: 26px; height: 26px; border-radius: 50%; border: 0; background: var(--thumb);
   box-shadow: 0 1px 4px rgba(0, 0, 0, .45); }
 
+/* 用键盘操作时只在圆钮上显示焦点, 不给整条滑块画框 */
+.range:focus { outline: none; }
+.range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--accent); }
+.range:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 3px var(--accent); }
+
 .pair-timer { display: grid; grid-template-columns: 1fr 110px; gap: 8px; align-items: center; }
 .pair-timer select { order: 1; }
 .pair-timer input { order: 2; text-align: right; }
@@ -311,10 +315,46 @@ a { color: var(--accent); }
   border: 1px solid var(--line); background: var(--card); color: var(--text); font: inherit;
   font-weight: 700; cursor: pointer; }
 .input.file:disabled { opacity: .5; cursor: not-allowed; }
+/* 拖入固件文件. 触屏没有拖文件的操作, 不显示提示 */
+.card.is-drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
+.card.is-drop > * { pointer-events: none; }
+@media (pointer: coarse) { .drop-hint { display: none; } }
 .rgb { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .pass { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
 input[type="color"] { width: 100%; height: 48px; padding: 3px 6px; border: 1px solid var(--line);
   border-radius: 999px; background: var(--field); cursor: pointer; }
+
+/* 没有标记为已接雾化片的通道 */
+.card.is-unused { opacity: .45; }
+.gap { margin-bottom: 12px; }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+.cols .field { margin-top: 0; min-width: 0; }
+.btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+.btn-row .btn { padding: 0 8px; }
+
+/* 小圆块多选: 通道, 星期 */
+.picks { display: flex; gap: 6px; flex-wrap: wrap; }
+.pick { min-width: 40px; min-height: 40px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--field); color: var(--muted); font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+.pick.active { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+
+/* 每日计划的一条 */
+.slot { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; padding: 14px 0;
+  border-top: 1px solid var(--line); }
+.slot-head { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; font-weight: 700; }
+.slot .picks { grid-column: 1 / -1; }
+.slot .input { padding: 0 12px; min-width: 0; }
+.slot.is-off .picks, .slot.is-off .input { opacity: .55; }
+
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 48px;
+  font-weight: 700; }
+.row span { color: var(--muted); font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.row .due { color: var(--warn); }
+
+.log { max-height: 320px; overflow-y: auto; }
+.log-row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0;
+  border-bottom: 1px solid var(--line); font-size: 13.5px; font-weight: 600; }
+.log-row time { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* 灯光模式 */
 .modes { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; }
@@ -361,7 +401,8 @@ input[type="color"] { width: 100%; height: 48px; padding: 3px 6px; border: 1px s
 .toast.is-err { background: #b91c1c; }
 
 @media (max-width: 560px) {
-  .tabs { grid-template-columns: repeat(5, auto); justify-content: space-between; }
+  .tabs i { display: none; }       /* 手机上只留两个字 */
+  .slot { grid-template-columns: 1fr 1fr; }
   .tabs a { font-size: clamp(12px, 3.6vw, 14px); min-height: 44px; }
   .brand-name { font-size: 20px; }
   .tile-num { font-size: 23px; }

@@ -8,6 +8,7 @@
 #include "board.h"
 #include "driver/rmt_tx.h"
 #include "esp_check.h"
+#include "esp_log.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "nvs.h"
@@ -17,6 +18,8 @@ static const char *TAG = "led";
 
 #define RMT_HZ      10000000    // 0.1 us/tick
 #define BLINK_MS    500
+#define SAVE_DELAY_MS   2000
+#define SAVE_RETRY_MS   10000
 #define REFRESH_MS  1000        // 定时重发, 灯受干扰变色后能自己恢复
 
 typedef struct {
@@ -32,6 +35,7 @@ static const char *const s_names[LED_MODE_COUNT] = {
 static rmt_channel_handle_t s_chan;
 static rmt_encoder_handle_t s_encoder;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static int s_save_in_ms;                // 还有多久写入 Flash, 0 = 没有要保存的
 static led_config_t s_cfg = {
     .mode = LED_STATUS,
     .color = 0x20A0FF,
@@ -109,9 +113,30 @@ esp_err_t led_set(const led_config_t *cfg)
         return ESP_ERR_INVALID_ARG;
     }
     portENTER_CRITICAL(&s_mux);
-    s_cfg = *cfg;
+    if (memcmp(&s_cfg, cfg, sizeof(s_cfg)) != 0) {
+        s_cfg = *cfg;
+        s_save_in_ms = SAVE_DELAY_MS;
+    }
     portEXIT_CRITICAL(&s_mux);
-    return save(cfg);
+    return ESP_OK;
+}
+
+static void save_if_due(int period_ms)
+{
+    portENTER_CRITICAL(&s_mux);
+    const bool pending = s_save_in_ms > 0;
+    s_save_in_ms = s_save_in_ms > period_ms ? s_save_in_ms - period_ms : 0;
+    const bool due = pending && s_save_in_ms == 0;
+    const led_config_t cfg = s_cfg;
+    portEXIT_CRITICAL(&s_mux);
+    if (due && save(&cfg) != ESP_OK) {
+        ESP_LOGW(TAG, "灯光设置保存失败, 稍后重试");
+        portENTER_CRITICAL(&s_mux);
+        if (s_save_in_ms == 0) {
+            s_save_in_ms = SAVE_RETRY_MS;
+        }
+        portEXIT_CRITICAL(&s_mux);
+    }
 }
 
 const char *led_mode_name(led_mode_t mode)
@@ -213,6 +238,7 @@ void led_poll(int period_ms)
     static uint32_t now_ms;
     static int since_sent_ms = REFRESH_MS;
 
+    save_if_due(period_ms);
     if (!s_chan) {
         return;
     }

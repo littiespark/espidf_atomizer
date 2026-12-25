@@ -25,12 +25,13 @@ typedef struct {
 // 需要先初始化 NVS. 会读回上次保存的灯光设置.
 esp_err_t led_init(void);
 
-// 每 period_ms 调用一次. 初始化失败时什么也不做.
+// 每 period_ms 调用一次. 初始化失败时只负责保存设置.
 void led_poll(int period_ms);
 
 led_config_t led_get(void);
 
-// 立即生效并保存, 重启后保持. 参数超范围返回 ESP_ERR_INVALID_ARG.
+// 立即生效, 停止变化 2 秒后由 led_poll 写入 Flash (网页拖动滑块时每秒会改十来次).
+// 参数超范围返回 ESP_ERR_INVALID_ARG.
 esp_err_t led_set(const led_config_t *cfg);
 
 // 命令行用的名字, 如 "aurora". 查不到返回 LED_MODE_COUNT.
