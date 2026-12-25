@@ -291,7 +291,13 @@ a { color: var(--accent); }
 .pair-timer select { order: 1; }
 .pair-timer input { order: 2; text-align: right; }
 .pair-timer input[hidden] + select { grid-column: 1 / -1; }
-.input.file { padding: 9px 14px; height: auto; border-radius: 14px; font-weight: 600; font-size: 13px; }
+/* 文件选择框: 把浏览器自带的灰色按钮换成和其他按钮一样的胶囊形 */
+.input.file { padding: 5px 14px 5px 5px; font-weight: 600; font-size: 13px; color: var(--muted);
+  cursor: pointer; line-height: 32px; }
+.input.file::file-selector-button { height: 32px; margin-right: 12px; padding: 0 14px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--card); color: var(--text); font: inherit;
+  font-weight: 700; cursor: pointer; }
+.input.file:disabled { opacity: .5; cursor: not-allowed; }
 .rgb { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .pass { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
 input[type="color"] { width: 100%; height: 48px; padding: 3px 6px; border: 1px solid var(--line);
