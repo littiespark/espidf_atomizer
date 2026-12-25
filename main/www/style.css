@@ -213,6 +213,15 @@ a { color: var(--accent); }
 .bar { height: 5px; border-radius: 999px; background: var(--track); overflow: hidden; margin: 8px 0; }
 .bar > i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 999px;
   transition: width .2s; }
+/* 固件升级的进度 */
+.prog { margin: 14px 0 2px; }
+.prog-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+  font-size: 13.5px; font-weight: 700; }
+.prog-head b { font-size: 22px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; }
+.prog-track { height: 16px; border-radius: 999px; background: var(--track); overflow: hidden; margin: 6px 0; }
+.prog-track > i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 999px; }
+.prog-track.is-ok > i { background: var(--ok); }
+.prog-sub { color: var(--muted); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .bar.idle > i { background: transparent; }
 
 /* 灯光状态: 发光的圆点 */

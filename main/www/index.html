@@ -289,7 +289,11 @@
           <label for="otaFile">固件文件 (build 目录下的 espidf_atomizer.bin)</label>
           <input class="input file" type="file" id="otaFile" accept=".bin,application/octet-stream">
         </div>
-        <div class="bar" id="otaBar" hidden><i id="otaFill"></i></div>
+        <div class="prog" id="otaBar" hidden>
+          <div class="prog-head"><span id="otaStage">—</span><b id="otaPct">0 %</b></div>
+          <div class="prog-track" id="otaTrack" role="progressbar" aria-label="升级进度" aria-valuemin="0" aria-valuemax="100"><i id="otaFill"></i></div>
+          <div class="prog-sub" id="otaSub"></div>
+        </div>
         <button class="btn btn-primary btn-block" id="otaBtn" type="button" disabled>上传并升级</button>
         <div class="result" id="otaResult" hidden></div>
         <p class="note">不要选 merged-binary.bin, 它只用于 USB 烧录.</p>

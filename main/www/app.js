@@ -1083,9 +1083,39 @@ function otaResult(text, kind) {
   box.textContent = text || '';
   box.className = 'result' + (kind ? ' is-' + kind : '');
 }
-function otaProgress(pct) {
+// 上传占 0 ~ 90 %, 按实际传出的字节算; 校验和重启占最后 10 %, 设备不报告这两步的进度, 只标阶段.
+const OTA_UPLOAD_PCT = 90;
+// 显示的进度最快每秒走 OTA_BAR_SPEED %: 传得很快时也能看清过程, 而不是一眨眼跳到头.
+// 只会比实际慢, 不会比实际快; 上传本来就慢时没有影响.
+const OTA_BAR_SPEED = 25;
+let otaShown = 0;               // 现在显示的百分比
+let otaTarget = null;           // 实际进度 { pct, stage, sub }
+let otaTimer = 0;
+function otaDraw() {
+  const t = otaTarget;
+  otaShown = Math.min(t.pct, otaShown + OTA_BAR_SPEED * 0.05);
+  const pct = Math.floor(otaShown);
+  $('otaFill').style.width = otaShown + '%';
+  $('otaTrack').setAttribute('aria-valuenow', pct);
+  $('otaTrack').className = 'prog-track' + (pct === 100 ? ' is-ok' : '');
+  setText($('otaPct'), pct + ' %');
+  // 进度条还没走完上传这一段时, 不提前换成后面阶段的文字.
+  if (t.pct < OTA_UPLOAD_PCT || otaShown >= OTA_UPLOAD_PCT) {
+    setText($('otaStage'), t.stage);
+    setText($('otaSub'), t.sub || '');
+  }
+}
+function otaProgress(pct, stage, sub) {
+  clearInterval(otaTimer);
   $('otaBar').hidden = pct === null;
-  if (pct !== null) $('otaFill').style.width = pct + '%';
+  if (pct === null || pct === 0) otaShown = 0;
+  if (pct === null) return;
+  otaTarget = { pct, stage, sub };
+  otaDraw();
+  otaTimer = setInterval(() => {
+    otaDraw();
+    if (otaShown >= otaTarget.pct) clearInterval(otaTimer);
+  }, 50);
 }
 
 // 用 XMLHttpRequest 是因为它能报告上传进度. 请求体就是文件本身.
@@ -1098,7 +1128,10 @@ function otaUpload(file) {
     if (adminKey) xhr.setRequestHeader('X-Admin-Key', adminKey);
     xhr.timeout = 180000;
     xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) otaProgress(Math.floor(e.loaded * 100 / e.total));
+      if (!e.lengthComputable) return;
+      if (e.loaded >= e.total) otaProgress(OTA_UPLOAD_PCT, '第 2 步: 设备正在校验', '文件大小 ' + fmtBytes(file.size));
+      else otaProgress(Math.floor(e.loaded * OTA_UPLOAD_PCT / e.total), '第 1 步: 上传固件',
+        '文件大小 ' + fmtBytes(file.size));
     };
     xhr.onload = () => {
       let data = null;
@@ -1154,10 +1187,10 @@ async function otaStart() {
   $('otaFile').disabled = true;
   setChip($('otaChip'), '正在上传', 'warn');
   otaResult('正在上传, 请不要关闭页面或断电…', 'warn');
-  otaProgress(0);
+  otaProgress(0, '第 1 步: 上传固件', '文件大小 ' + fmtBytes(file.size));
   try {
     await otaUpload(file);
-    otaProgress(100);
+    otaProgress(95, '第 3 步: 设备正在重启', '约需 10 ~ 30 秒');
     setChip($('otaChip'), '正在重启', 'warn');
     otaResult('固件已写入并校验通过, 设备正在重启…', 'warn');
     const info = await otaWaitReboot();
@@ -1167,6 +1200,7 @@ async function otaStart() {
     } else {
       otaResult('升级完成: ' + before + ' → ' + info.firmware + '. 页面即将刷新.', 'ok');
       setChip($('otaChip'), '升级完成', 'ok');
+      otaProgress(100, '升级完成', before + ' → ' + info.firmware);
       setTimeout(() => location.reload(), 2500);     // 网页文件也在固件里, 要重新加载
       return;
     }

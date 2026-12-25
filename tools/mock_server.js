@@ -194,7 +194,12 @@ http.createServer((req, res) => {
     if (authRequired && req.headers['x-admin-key'] !== ADMIN_KEY) return fail(res, 401, 'bad_key', '管理口令不对');
     let size = 0;
     let first = -1;
-    req.on('data', (d) => { if (first < 0) first = d[0]; size += d.length; });
+    req.on('data', (d) => {         // 放慢接收, 接近真机的上传速度, 能看清进度条
+      if (first < 0) first = d[0];
+      size += d.length;
+      req.pause();
+      setTimeout(() => req.resume(), 250);
+    });
     req.on('end', () => {
       if (first !== 0xE9) return fail(res, 400, 'bad_image', '不是 ESP 固件文件 (请选 build 目录下的 espidf_atomizer.bin)');
       ch.forEach((c) => { c.on = false; });
