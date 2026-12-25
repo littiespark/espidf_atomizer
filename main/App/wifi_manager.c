@@ -28,7 +28,7 @@ static const char *TAG = "wifi";
 #define LOOP_MS             500
 #define CONNECT_TIMEOUT_MS  20000   // 一次连接最长等这么久
 #define TRIAL_ATTEMPTS      2       // 网页配网: 试这么多次还连不上就算失败
-#define AP_AFTER_FAILS      3       // 保存的路由器连续失败这么多次后开备用热点
+#define AP_AFTER_FAILS      1       // 保存的路由器第一次连不上就开备用热点 (找不到路由器时约 5 秒, 最长 20 秒)
 #define BACKOFF_BASE_MS     2000    // 重连间隔 4, 8, 16, 32, 60, 60... 秒
 #define BACKOFF_MAX_MS      60000
 #define AP_GRACE_MS         120000  // 连上路由器后热点再保留这么久, 让配网页面拿到结果和新地址
@@ -343,6 +343,9 @@ static void on_connect_failed(int reason)
         return;
     }
     if (s.fails >= AP_AFTER_FAILS) {
+        if (!s.ap_on) {
+            ESP_LOGW(TAG, "连不上 %s, 开启备用热点 %s (密码用串口命令 wifi 查看)", s.ssid, s_ap_ssid);
+        }
         ap_set(true);                       // 备用热点; 已经开着时只是取消自动关闭
         s.ap_off_at_ms = 0;
     }
