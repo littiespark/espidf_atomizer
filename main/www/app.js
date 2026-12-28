@@ -1776,14 +1776,21 @@ const cylinders = Array.from({length:4}, (_, i) => {
   $('pistons').append(box);
   return {box,piston};
 });
+function rpmLimit() {
+  const limit=Math.floor(30000/Number($('pulse').value));
+  return slowRev ? 300 : gear ? Math.min(limit,Number($('rpmHigh').value)||limit) : limit;
+}
+let tickScale=0;
 function marks() {
+  if (tickScale===rpmLimit()) return;
+  tickScale=rpmLimit();
   $('revTicks').replaceChildren();
   for (let i=0; i<=8; i++) {
     const t = document.createElementNS('http://www.w3.org/2000/svg','text');
     t.setAttribute('x',160-108*Math.cos(i*Math.PI/8));
     t.setAttribute('y',147-108*Math.sin(i*Math.PI/8));
     t.setAttribute('font-size','11');
-    t.textContent = Math.round(i*(slowRev ? 37.5 : 1000));
+    t.textContent = Math.round(i*tickScale/8);
     $('revTicks').append(t);
   }
 }
@@ -1791,7 +1798,7 @@ function drawMotor(now) {
   frame = 0;
   if ($('motorPanel').hidden || $('page-mist').hidden) return;
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (speed && !reduced) phase = (phase + Math.min(60,now-lastFrame)*Math.min(speed,150)/30000)%4;
+  if (speed && !reduced) phase = (phase + Math.min(60,now-lastFrame)*(slowRev?Math.min(speed,150):30+150*Math.max(0,Math.min(1,(speed-800)/Math.max(1,rpmLimit()-800))))/30000)%4;
   lastFrame = now;
   cylinders.forEach(({box,piston},i) => {
     const y = 16*(1-Math.cos(phase*Math.PI)*(i===0 || i===3 ? 1 : -1));
@@ -1815,7 +1822,7 @@ function updateGauge(goal, scale) {
     gaugeRPM=from+(goal-from)*fraction;
     setText($('revValue'),String(Math.round(gaugeRPM)));
     $('revArc').setAttribute('stroke-dasharray',Math.min(100,100*gaugeRPM/scale)+' 100');
-    $('revArc').setAttribute('stroke',gaugeRPM>=7000?'#fa655a':'#589fff');
+    $('revArc').setAttribute('stroke',gaugeRPM>=scale*0.875?'#fa655a':'#589fff');
     if(fraction<1) gaugeFrame=requestAnimationFrame(paint);
   }
   paint(start);
@@ -1826,8 +1833,12 @@ function dashboard() {
   $('pulseValue').textContent = $('pulse').value+' ms';
   $('holdRev').setAttribute('aria-pressed',cruise);
   $('slowRev').setAttribute('aria-pressed',slowRev);
-  updateGauge(speed, slowRev ? 300 : 8000);
-  $('revState').textContent = 'RPM · '+(gear && st.engine.run ? (st.engine.waiting?'达标待机':'自动挡') : !speed?'已熄火':speed>=8000?'限转':slowRev?'慢动作':cruise?'巡航':'运行中');
+  marks();
+  const cap=rpmLimit();
+  const gap=speed ? Math.max(0,30000/speed-Number($('pulse').value)).toFixed(1)+' ms' : '—';
+  setText($('pulseLimit'),'单路轮喷 · 上限 '+cap+' RPM · 理论空闲 '+gap);
+  updateGauge(speed,cap);
+  $('revState').textContent = 'RPM · '+(gear && st.engine.run ? (st.engine.waiting?'达标待机':'自动挡') : !speed?'已熄火':speed>=cap?'限转':slowRev?'慢动作':cruise?'巡航':'运行中');
   $('fireText').textContent = '1 → 3 → 4 → 2'+(speed?'　每 '+(30000/speed).toFixed(1)+' ms 点火'+(speed>150?' · 动画慢放':''):'　点火顺序');
   if (!frame && !$('motorPanel').hidden) frame=requestAnimationFrame(drawMotor);
 }
@@ -1866,14 +1877,14 @@ function renderMotor() {
   $('pulse').disabled=m.run && !driving;
   $('motorMode').disabled=m.run;
   $('motorHint').textContent=m.run && cruise ?
-    (sending || motorDirty ? '正在同步巡航设置…' : '定速巡航中 · 关闭网页或断网后仍会喷雾，点立即熄火停止。') : m.run?'引擎接管四路，独立功率暂不参与调制。':!st.water.level_ok?'请先加水。':busy?'先停止各通道及自动运行。':slowRev?'慢动作 60～300 RPM':'怠速 800 RPM · 限转 8000 RPM';
+    (sending || motorDirty ? '正在同步巡航设置…' : '定速巡航中 · 关闭网页或断网后仍会喷雾，点立即熄火停止。') : m.run?'引擎接管四路，独立功率暂不参与调制。':!st.water.level_ok?'请先加水。':busy?'先停止各通道及自动运行。':slowRev?'慢动作 60～300 RPM':'油门从 800 RPM 线性调至脉宽允许的上限。';
   if (gear) {
     const v=gearValues();
-    const invalid=gearIds.some(id=>!$(id).value || !$(id).validity.valid) || v.low>=v.high || v.min_rpm>=v.max_rpm;
+    const invalid=gearIds.some(id=>!$(id).value || !$(id).validity.valid) || v.low>=v.high || v.min_rpm>=rpmLimit();
     $('ignite').disabled ||= !m.run && (!st.sensor.valid || invalid);
     $('ignite').textContent=m.run?'退出自动挡':'启动自动挡';
     $('gas').disabled=true;
-    $('motorHint').textContent=invalid?'湿度范围 30～80%，转速 800～8000，两个上限均须高于下限。':
+    $('motorHint').textContent=invalid?'湿度范围 30～80%，最低转速须低于当前限速，且不低于 800 RPM。':
       !st.sensor.valid || m.sensor_fault?'传感器读数异常，确认恢复后请手动启动。':
       !st.water.level_ok?'请先加水。':!m.run && busy?'请先停止其他运行模式。':
       '达到 '+v.high+'% 停喷，降至 '+v.low+'% 自动点火。断网继续运行，缺水或传感器故障退出。';

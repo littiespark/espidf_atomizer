@@ -39,7 +39,7 @@ static struct {
     int target;
     int64_t check_us;
     int rpm, throttle, pulse, slot;
-    int64_t phase, last, lease, until[4];
+    int64_t phase, last, lease, until;
 } motor;
 typedef struct { int low, high, min_rpm, max_rpm; } gear_config_t;
 static gear_config_t gear_cfg = {50, 60, 800, 8000};
@@ -88,20 +88,23 @@ static void gear_target(int rh, int64_t now)
     if (rh >= top || (motor.waiting && rh > bottom)) {
         motor.waiting = true;
         motor.rpm = motor.throttle = 0;
-        for (int i = 0; i < 4; ++i) motor.until[i] = 0;
+        motor.until = 0;
         return;
     }
     if (motor.waiting) {
         motor.waiting = false;
         motor.phase = motor.slot = 0;
         motor.last = now;
-        motor.until[0] = now + motor.pulse * 1000;
+        motor.until = now + motor.pulse * 1000;
     }
     int span = 2 * (top - bottom);
     int demand = top - rh;
     if (demand > span) demand = span;
     motor.throttle = (100 * demand + span/2) / span;
-    motor.target = gear_cfg.min_rpm + (gear_cfg.max_rpm - gear_cfg.min_rpm) * demand / span;
+    const int limit = 30000 / motor.pulse;
+    const int high = gear_cfg.max_rpm < limit ? gear_cfg.max_rpm : limit;
+    const int low = gear_cfg.min_rpm;
+    motor.target = low + (high - low) * demand / span;
 }
 
 static SemaphoreHandle_t s_lock;
@@ -203,7 +206,7 @@ static void start_locked(int ch, int64_t start_us)
 // 四冲程每半转点火一次。phase 的单位为 RPM·微秒，保留余数避免整毫秒舍入漂移。
 static void engine_tick(int64_t now)
 {
-    static const int order[] = {0, 2, 3, 1};
+
     if ((!motor.gear && !motor.cruise && now >= motor.lease) || !water_ok() || s_enabled != 15) {
         stop_locked(0, !water_ok() ? CONTROL_STOP_WATER : CONTROL_STOP_USER);
         return;
@@ -220,30 +223,29 @@ static void engine_tick(int64_t now)
         }
         if (motor.waiting) return;
     }
+    if (!motor.until) {
+        motor.last = now;
+        motor.until = now + motor.pulse * 1000;
+    }
     int64_t dt = now - motor.last;
     motor.last = now;
     if (dt > 3000) dt = 3000; // 调度延误时不补发一串脉冲
-    int target = motor.slow ? 60 + motor.throttle * 24 / 10 : 800 + motor.throttle * 72;
+    const int limit = 30000 / motor.pulse;
+    int target = motor.slow ? 60 + motor.throttle * 24 / 10 :
+                 800 + ((limit - 800) * motor.throttle + 50) / 100;
     if (motor.gear) target = motor.target;
-    if (!motor.gear && !motor.slow && motor.throttle == 0) {
-        int n = (int)((now / 20000) % 80);
-        target += (n < 40 ? n : 80 - n) - 20;
-    }
+    if (motor.rpm > limit) motor.rpm = limit;
     int step = motor.slow ? 1 : (target > motor.rpm ? 4 : 3);
     int delta = target - motor.rpm;
     motor.rpm += delta > step ? step : delta < -step ? -step : delta;
     motor.phase += dt * motor.rpm;
-    if (!motor.slow && motor.rpm == 8000 && motor.throttle == 100 &&
-        (now / 1000) % 200 < 25) {
-        // 红线限转期间跳过新点火，不追补脉冲。
+    // 脉宽改变时也要等旧脉冲结束，不积压点火请求。
+    if (motor.phase >= 30000000 && now >= motor.until) {
         motor.phase %= 30000000;
-        return;
-    }
-    if (motor.phase >= 30000000) {
-        motor.phase -= 30000000;
         motor.slot = (motor.slot + 1) % 4;
-        motor.until[order[motor.slot]] = now + motor.pulse * 1000;
+        motor.until = now + motor.pulse * 1000;
     }
+
 }
 
 esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool cruise,
@@ -252,7 +254,8 @@ esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool
     gear_config_t requested = {low, high, min_rpm, max_rpm};
     if (gear && (action != 1 || slow || cruise || !gear_valid(requested))) return ESP_ERR_INVALID_ARG;
     if (action < 0 || action > 2 || throttle < 0 || throttle > 100 ||
-        pulse_ms < 1 || pulse_ms > 12) return ESP_ERR_INVALID_ARG;
+        pulse_ms < 10 || pulse_ms > 30) return ESP_ERR_INVALID_ARG;
+    if (gear && min_rpm >= 30000 / pulse_ms) return ESP_ERR_INVALID_ARG;
     lock();
     esp_err_t err = ESP_OK;
     const int64_t now = esp_timer_get_time();
@@ -276,9 +279,9 @@ esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool
                 motor.slot = 0;
                 motor.last = now;
                 motor.rpm = slow ? 60 : 200;
+                motor.until = 0; // 首次在控制任务内实际开启时计时
                 for (int i = 0; i < 4; ++i) {
                     start_locked(i, now);
-                    motor.until[i] = i ? 0 : now + pulse_ms * 1000;
                 }
             }
         }
@@ -338,7 +341,25 @@ static void tick(void)
             s_last_trip_ms = now_us / 1000;
         }
     }
-    if (motor.run) engine_tick(now_us);
+    int selected = -1;
+    if (motor.run) {
+        static const int order[] = {0, 2, 3, 1};
+        engine_tick(now_us);
+        if (motor.run && !motor.waiting && now_us < motor.until) selected = order[motor.slot];
+        // 先关后开。即使 P4 切换到 P2，也不能按编号先开启下一路。
+        for (int i = 0; motor.run && i < BOARD_CH_COUNT; ++i) {
+            if (s_ch[i].deadline_us && now_us >= s_ch[i].deadline_us) {
+                stop_locked(i, CONTROL_STOP_TIMER);
+                break;
+            }
+            if (i == selected || !s_ch[i].gate) continue;
+            if (atomizer_set_on(i, false) != ESP_OK) {
+                stop_locked(i, CONTROL_STOP_FAULT);
+                break;
+            }
+            s_ch[i].gate = false;
+        }
+    }
     for (int i = 0; i < BOARD_CH_COUNT; i++) {
         channel_t *c = &s_ch[i];
         if ((c->on || c->member) && c->deadline_us && now_us >= c->deadline_us) {
@@ -346,7 +367,7 @@ static void tick(void)
             ESP_LOGI(TAG, "P%d 定时结束", i + 1);
         }
         const bool want = c->on && now_us >= c->start_us &&
-                          (motor.run ? now_us < motor.until[i] : burst_window(i, c->params.power_pct, now_us));
+                          (motor.run ? i == selected : burst_window(i, c->params.power_pct, now_us));
         if (want == c->gate) {
             continue;
         }
@@ -676,7 +697,7 @@ void control_get_status(control_status_t *out)
     out->max_rpm = gear_cfg.max_rpm;
     out->rpm = motor.run ? motor.rpm : 0;
     out->slot = motor.slot;
-    out->pulse_ms = motor.pulse ? motor.pulse : 8;
+    out->pulse_ms = motor.pulse ? motor.pulse : 12;
     out->throttle = motor.throttle;
     out->slow = motor.slow;
     out->cruise = motor.run && motor.cruise;

@@ -214,7 +214,7 @@
             <label>湿度下限 %<input class="input" type="number" id="rhLow" min="30" max="79" value="50"></label>
             <label>湿度上限 %<input class="input" type="number" id="rhHigh" min="31" max="80" value="60"></label>
             <label>最低 RPM<input class="input" type="number" id="rpmLow" min="800" max="7999" value="800"></label>
-            <label>最高 RPM<input class="input" type="number" id="rpmHigh" min="801" max="8000" value="8000"></label>
+            <label>期望上限 RPM<input class="input" type="number" id="rpmHigh" min="801" max="8000" value="8000"></label>
           </div>
           <label id="demoLabel" hidden>模拟湿度 · 仅本机演示<input type="range" id="demoRH" min="25" max="85" step="1" value="45"></label>
         </div>
@@ -233,8 +233,9 @@
         <div class="motorBtns"><button class="btn btn-primary" id="ignite">启动引擎</button><button class="btn" id="slowRev" aria-pressed="false">慢动作</button><button class="btn" id="holdRev" aria-pressed="false">定速巡航</button></div>
         <div class="card-head"><label for="gas">油门</label><b id="gasValue">0%</b></div>
         <input id="gas" type="range" min="0" max="100" value="0">
-        <div class="card-head"><label for="pulse">单次喷雾</label><b id="pulseValue">8 ms</b></div>
-        <input id="pulse" type="range" min="1" max="12" value="8">
+        <div class="card-head"><label for="pulse">单次喷雾</label><b id="pulseValue">12 ms</b></div>
+        <input id="pulse" type="range" min="10" max="30" step="1" value="12">
+        <div class="note" id="pulseLimit"></div>
         <p class="note" id="motorHint"></p>
         <p class="note" id="manualNote">松开油门回怠速。先开巡航，再拖动油门，松手保持。巡航确认后，退出页面或断网仍会喷雾。普通模式离页停机，失联 3 秒停机。四路共用脉宽，保留各路频率、占空比和定时，任一路到时全停。</p>
       </div>

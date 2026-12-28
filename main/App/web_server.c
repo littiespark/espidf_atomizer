@@ -913,13 +913,13 @@ static esp_err_t post_engine(httpd_req_t *req)
     char buf[BODY_MAX + 1];
     cJSON *body = read_json(req, buf);
     if (!body) return ESP_OK;
-    long action = 0, throttle = 0, pulse = 8;
+    long action = 0, throttle = 0, pulse = 12;
     long low = 50, high = 60, min_rpm = 800, max_rpm = 8000;
     bool gear = false;
     bool slow = false, cruise = false;
     bool valid = get_int(body, "action", 0, 2, &action) == FIELD_OK &&
         (!action || (get_int(body, "throttle", 0, 100, &throttle) == FIELD_OK &&
-         get_int(body, "pulse", 1, 12, &pulse) == FIELD_OK &&
+         get_int(body, "pulse", 10, 30, &pulse) == FIELD_OK &&
          get_bool(body, "slow", &slow) == FIELD_OK && get_bool(body, "cruise", &cruise) == FIELD_OK));
     if (valid && action) {
         valid = get_bool(body, "gear", &gear) != FIELD_BAD &&
