@@ -9,7 +9,6 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
-#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -23,7 +22,6 @@ static const char *TAG = "wifi";
 
 #define NVS_NAMESPACE       "wifimgr"
 #define KEY_STA             "sta"       // 路由器名称和密码, 一个 blob 一次写入
-#define KEY_AP_PASS         "ap_pass"
 
 #define LOOP_MS             500
 #define CONNECT_TIMEOUT_MS  20000   // 一次连接最长等这么久
@@ -91,7 +89,6 @@ static nvs_handle_t s_nvs;
 static esp_netif_t *s_sta_netif;
 static esp_netif_t *s_ap_netif;
 static char s_ap_ssid[WIFI_MGR_SSID_MAX + 1];
-static char s_ap_pass[WIFI_MGR_AP_PASS_LEN + 1];
 static bool s_mdns;
 static bool s_started;
 
@@ -193,15 +190,6 @@ bool wifi_mgr_credentials_valid(const char *ssid, const char *password)
 
 // ---- NVS -------------------------------------------------------------------
 
-static bool load_str(const char *key, char *buf, size_t size)
-{
-    size_t len = size;
-    if (nvs_get_str(s_nvs, key, buf, &len) != ESP_OK) {
-        buf[0] = '\0';
-        return false;
-    }
-    return true;
-}
 
 // 名称和密码放在一个 blob 里: NVS 对单个键的更新是原子的, 断电不会留下"新名称 + 旧密码".
 typedef struct {
@@ -209,39 +197,60 @@ typedef struct {
     char pass[WIFI_MGR_PASS_MAX + 1];
 } sta_blob_t;
 
-static esp_err_t save_credentials(const char *ssid, const char *pass)
+// 首项为最近成功连接的网络。旧版单条 blob 可直接作为长度为 1 的列表读取。
+static sta_blob_t profiles[WIFI_MGR_MAX_PROFILES];
+static size_t profile_count;
+static size_t candidates[WIFI_MGR_MAX_PROFILES];
+static size_t remaining;
+static size_t hidden_cursor;
+static bool choosing;
+static bool use_saved;
+
+static void select_profile(size_t index)
 {
-    sta_blob_t blob = { 0 };
-    snprintf(blob.ssid, sizeof(blob.ssid), "%s", ssid);
-    snprintf(blob.pass, sizeof(blob.pass), "%s", pass);
-    esp_err_t err = nvs_set_blob(s_nvs, KEY_STA, &blob, sizeof(blob));
-    if (err == ESP_OK) {
-        err = nvs_commit(s_nvs);
-    }
-    memset(&blob, 0, sizeof(blob));
-    return err;
+
+    memcpy(s.ssid, profiles[index].ssid, sizeof(s.ssid));
+    memcpy(s.pass, profiles[index].pass, sizeof(s.pass));
 }
 
-// 读不到或长度不对返回 false, ssid 和 pass 置空. 缓冲区大小同 sta_blob_t 的两个成员.
-static bool load_credentials(char *ssid, char *pass)
+static bool load_profiles(void)
 {
-    sta_blob_t blob = { 0 };
-    size_t len = sizeof(blob);
-    const bool ok = nvs_get_blob(s_nvs, KEY_STA, &blob, &len) == ESP_OK && len == sizeof(blob);
-    if (ok) {
-        blob.ssid[WIFI_MGR_SSID_MAX] = '\0';
-        blob.pass[WIFI_MGR_PASS_MAX] = '\0';
-        memcpy(ssid, blob.ssid, sizeof(blob.ssid));
-        memcpy(pass, blob.pass, sizeof(blob.pass));
-    } else {
-        ssid[0] = '\0';
-        pass[0] = '\0';
+    size_t len = sizeof(profiles);
+    if (nvs_get_blob(s_nvs, KEY_STA, profiles, &len) != ESP_OK ||
+        !len || len > sizeof(profiles) || len % sizeof(profiles[0])) {
+        return false;
     }
-    memset(&blob, 0, sizeof(blob));
-    return ok;
+    for (size_t i = 0; i < len / sizeof(profiles[0]); ++i) {
+        sta_blob_t *item = &profiles[i];
+        if (item->ssid[WIFI_MGR_SSID_MAX] || item->pass[WIFI_MGR_PASS_MAX] ||
+            !wifi_mgr_credentials_valid(item->ssid, item->pass)) {
+            continue;
+        }
+        profiles[profile_count++] = *item;
+    }
+    if (!profile_count) return false;
+    select_profile(0);
+    return true;
 }
 
-// 只删路由器的名称和密码. 热点密码, 雾化参数, 灯光都不动.
+static void remember_connected(void)
+{
+    size_t i = 0;
+    while (i < profile_count && strcmp(profiles[i].ssid, s.ssid)) ++i;
+    remaining = 0;
+    if (!i && profile_count && !strcmp(profiles[0].pass, s.pass)) return;
+    if (i == profile_count && profile_count < WIFI_MGR_MAX_PROFILES) ++profile_count;
+    if (i == WIFI_MGR_MAX_PROFILES) --i;
+    memmove(profiles + 1, profiles, i * sizeof(profiles[0]));
+    memcpy(profiles[0].ssid, s.ssid, sizeof(s.ssid));
+    memcpy(profiles[0].pass, s.pass, sizeof(s.pass));
+    esp_err_t err = nvs_set_blob(s_nvs, KEY_STA, profiles, profile_count * sizeof(profiles[0]));
+    if (err == ESP_OK) err = nvs_commit(s_nvs);
+    if (err != ESP_OK) ESP_LOGE(TAG, "WiFi 列表保存失败: %s", esp_err_to_name(err));
+}
+
+
+// 只删路由器的名称和密码. 雾化参数, 灯光都不动.
 static esp_err_t erase_credentials(void)
 {
     esp_err_t err = nvs_erase_key(s_nvs, KEY_STA);
@@ -249,31 +258,6 @@ static esp_err_t erase_credentials(void)
         err = nvs_commit(s_nvs);
     }
     return err;
-}
-
-// 需要在 esp_wifi_start() 之后调用: 射频开启后 esp_fill_random 才是真随机数.
-static void load_or_create_ap_password(void)
-{
-    // 去掉了容易看错的 0 o 1 l i.
-    static const char charset[] = "abcdefghjkmnpqrstuvwxyz23456789";
-    if (load_str(KEY_AP_PASS, s_ap_pass, sizeof(s_ap_pass)) &&
-        strlen(s_ap_pass) == WIFI_MGR_AP_PASS_LEN) {
-        return;
-    }
-    uint8_t rnd[WIFI_MGR_AP_PASS_LEN];
-    esp_fill_random(rnd, sizeof(rnd));
-    for (int i = 0; i < WIFI_MGR_AP_PASS_LEN; i++) {
-        s_ap_pass[i] = charset[rnd[i] % (sizeof(charset) - 1)];
-    }
-    s_ap_pass[WIFI_MGR_AP_PASS_LEN] = '\0';
-    esp_err_t err = nvs_set_str(s_nvs, KEY_AP_PASS, s_ap_pass);
-    if (err == ESP_OK) {
-        err = nvs_commit(s_nvs);
-    }
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "热点密码保存失败, 下次上电会重新生成");
-    }
-    ESP_LOGI(TAG, "已为本机生成热点密码, 用串口命令 wifi 查看");
 }
 
 // ---- 热点 ------------------------------------------------------------------
@@ -284,9 +268,8 @@ static esp_err_t ap_apply_config(void)
     const size_t ssid_len = strlen(s_ap_ssid);
     memcpy(cfg.ap.ssid, s_ap_ssid, ssid_len);
     cfg.ap.ssid_len = ssid_len;
-    memcpy(cfg.ap.password, s_ap_pass, strlen(s_ap_pass));
     cfg.ap.channel = 1;                     // STA 连上路由器后, 热点会跟着换到路由器的信道
-    cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    cfg.ap.authmode = WIFI_AUTH_OPEN;
     cfg.ap.max_connection = 4;
     const esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &cfg);
     memset(&cfg, 0, sizeof(cfg));
@@ -344,7 +327,7 @@ static void on_connect_failed(int reason)
     }
     if (s.fails >= AP_AFTER_FAILS) {
         if (!s.ap_on) {
-            ESP_LOGW(TAG, "连不上 %s, 开启备用热点 %s (密码用串口命令 wifi 查看)", s.ssid, s_ap_ssid);
+            ESP_LOGW(TAG, "连不上 %s, 开启备用热点 %s (无需密码)", s.ssid, s_ap_ssid);
         }
         ap_set(true);                       // 备用热点; 已经开着时只是取消自动关闭
         s.ap_off_at_ms = 0;
@@ -354,8 +337,9 @@ static void on_connect_failed(int reason)
     if (delay_ms > BACKOFF_MAX_MS) {
         delay_ms = BACKOFF_MAX_MS;
     }
+    ESP_LOGW(TAG, "连接 %s 失败 (原因码 %d)", s.ssid, reason);
+    if (remaining) delay_ms = 1000;
     s.next_try_ms = now_ms() + delay_ms;
-    ESP_LOGW(TAG, "连接 %s 失败 (原因码 %d), %d 秒后重试", s.ssid, reason, (int)(delay_ms / 1000));
 }
 
 static void start_connect(void)
@@ -397,6 +381,15 @@ static void drop_link(void)
 
 // ---- 扫描 ------------------------------------------------------------------
 
+static void scan_failed(void)
+{
+    set_scan_state(WIFI_SCAN_FAILED);
+    if (choosing) {
+        choosing = false;
+        if (s.have_saved) on_connect_failed(REASON_TIMEOUT);
+    }
+}
+
 static void try_start_scan(void)
 {
     if (s.phase == PH_CONNECTING) {
@@ -415,50 +408,75 @@ static void try_start_scan(void)
     }
     if (++s.scan_tries >= SCAN_START_TRIES) {
         s.scan_wanted = false;
-        set_scan_state(WIFI_SCAN_FAILED);
+        scan_failed();
         ESP_LOGW(TAG, "扫描启动失败");
     }
 }
 
 static void collect_scan_results(void)
 {
-    static wifi_ap_record_t records[WIFI_MGR_SCAN_MAX];
-    uint16_t count = WIFI_MGR_SCAN_MAX;
-    // 不管要不要结果都得取一次, 驱动才会释放扫描结果占的内存.
-    const esp_err_t err = esp_wifi_scan_get_ap_records(&count, records);
     if (!s.scanning) {
+        esp_wifi_clear_ap_list();
         return;
     }
     s.scanning = false;
-    if (err != ESP_OK) {
-        set_scan_state(WIFI_SCAN_FAILED);
+    uint16_t count = 0;
+    if (esp_wifi_scan_get_ap_num(&count) != ESP_OK) {
+        esp_wifi_clear_ap_list();
+        scan_failed();
         return;
     }
-    lock();
-    s_scan_count = 0;
-    for (int i = 0; i < count && s_scan_count < WIFI_MGR_SCAN_MAX; i++) {
-        const char *ssid = (const char *)records[i].ssid;
-        const size_t len = strnlen(ssid, WIFI_MGR_SSID_MAX);
-        if (len == 0) {
-            continue;
+    static wifi_mgr_ap_t visible[WIFI_MGR_SCAN_MAX];
+    int used = 0;
+    int best[WIFI_MGR_MAX_PROFILES];
+    for (size_t k = 0; k < profile_count; ++k) best[k] = -1000;
+    // 网页只显示前若干项，自动选择遍历所有 AP，同名取最强。
+    for (uint16_t i = 0; i < count; ++i) {
+        wifi_ap_record_t ap;
+        if (esp_wifi_scan_get_ap_record(&ap) != ESP_OK) {
+            esp_wifi_clear_ap_list();
+            scan_failed();
+            return;
         }
-        bool seen = false;
-        for (int k = 0; k < s_scan_count; k++) {
-            if (strlen(s_scan[k].ssid) == len && memcmp(s_scan[k].ssid, ssid, len) == 0) {
-                seen = true;        // 结果按信号排序, 先出现的更强
-                break;
-            }
+        ap.ssid[WIFI_MGR_SSID_MAX] = 0;
+        const char *name = (const char *)ap.ssid;
+        if (!name[0]) continue;
+        for (size_t k = 0; k < profile_count; ++k) {
+            if (!strcmp(name, profiles[k].ssid) &&
+                (profiles[k].pass[0] != 0) == (ap.authmode != WIFI_AUTH_OPEN) &&
+                ap.rssi > best[k]) best[k] = ap.rssi;
         }
-        if (seen) {
-            continue;
-        }
-        wifi_mgr_ap_t *out = &s_scan[s_scan_count++];
-        memcpy(out->ssid, ssid, len);
-        out->ssid[len] = '\0';
-        out->rssi = records[i].rssi;
-        out->channel = records[i].primary;
-        out->auth = (uint8_t)records[i].authmode;
+        int j = 0;
+        while (j < used && strcmp(visible[j].ssid, name)) ++j;
+        if (j == WIFI_MGR_SCAN_MAX || (j < used && visible[j].rssi >= ap.rssi)) continue;
+        if (j == used) ++used;
+        snprintf(visible[j].ssid, sizeof(visible[j].ssid), "%s", name);
+        visible[j].rssi = ap.rssi;
+        visible[j].channel = ap.primary;
+        visible[j].auth = (uint8_t)ap.authmode;
     }
+    if (choosing && profile_count && !s.trial && s.phase == PH_IDLE) {
+        remaining = 0;
+        for (size_t k = 0; k < profile_count; ++k) {
+            if (best[k] == -1000) continue;
+            size_t j = remaining++;
+            while (j && best[candidates[j-1]] >= best[k]) {
+                candidates[j] = candidates[j-1];
+                --j;
+            }
+            candidates[j] = k;
+        }
+        if (!remaining) {
+            ap_set(true);
+            s.ap_off_at_ms = 0;
+            // 兼容隐藏网络，每轮仅主动探测一个未广播的名称。
+            candidates[remaining++] = hidden_cursor++ % profile_count;
+        }
+    }
+    choosing = false;
+    lock();
+    s_scan_count = used;
+    memcpy(s_scan, visible, used * sizeof(visible[0]));
     s_scan_state = WIFI_SCAN_DONE;
     unlock();
 }
@@ -468,7 +486,18 @@ static void collect_scan_results(void)
 static void handle_connect_request(void)
 {
     lock();
-    const bool valid = s_pending.valid;
+    bool valid = s_pending.valid;
+    if (valid && use_saved) {
+        valid = false;
+        for (size_t i = 0; i < profile_count; ++i) {
+            if (!strcmp(profiles[i].ssid, s_pending.ssid)) {
+                memcpy(s_pending.pass, profiles[i].pass, sizeof(s_pending.pass));
+                valid = true;
+                break;
+            }
+        }
+        if (!valid) memset(&s_pending, 0, sizeof(s_pending));
+    }
     if (valid) {
         memcpy(s.t_ssid, s_pending.ssid, sizeof(s.t_ssid));
         memcpy(s.t_pass, s_pending.pass, sizeof(s.t_pass));
@@ -478,6 +507,8 @@ static void handle_connect_request(void)
     if (!valid) {
         return;
     }
+    choosing = false;
+    remaining = 0;
     s.trial = true;
     s.fails = 0;
     s.try_state = WIFI_TRY_CONNECTING;
@@ -505,6 +536,9 @@ static void handle_clear_request(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "清除 WiFi 配置失败: %s", esp_err_to_name(err));
     }
+    choosing = false;
+    memset(profiles, 0, sizeof(profiles));
+    profile_count = remaining = 0;
     s.have_saved = false;
     memset(s.ssid, 0, sizeof(s.ssid));
     memset(s.pass, 0, sizeof(s.pass));
@@ -530,11 +564,7 @@ static void handle_got_ip(void)
     s.phase = PH_CONNECTED;
     s.fails = 0;
     if (s.trial) {
-        // 连上并拿到地址才算有效配置, 到这里才写入.
-        const esp_err_t err = save_credentials(s.t_ssid, s.t_pass);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "WiFi 配置保存失败: %s, 本次上电仍可使用", esp_err_to_name(err));
-        }
+
         memcpy(s.ssid, s.t_ssid, sizeof(s.ssid));
         memcpy(s.pass, s.t_pass, sizeof(s.pass));
         s.have_saved = true;
@@ -542,6 +572,7 @@ static void handle_got_ip(void)
         s.try_state = WIFI_TRY_SUCCESS;
         s.try_reason = 0;
     }
+    remember_connected();
     if (s.ap_on) {
         s.ap_off_at_ms = now_ms() + AP_GRACE_MS;
     }
@@ -605,13 +636,23 @@ static void periodic(void)
     if (s.scanning && now - s.scan_started_ms >= SCAN_TIMEOUT_MS) {
         esp_wifi_scan_stop();
         s.scanning = false;
-        set_scan_state(WIFI_SCAN_FAILED);
+        scan_failed();
     }
     if (s.scan_wanted && !s.scanning) {
         try_start_scan();
     }
     if (s.phase == PH_IDLE && has_target() && !s.scanning && !s.scan_wanted && now >= s.next_try_ms) {
-        start_connect();
+        if (s.trial) {
+            start_connect();
+        } else if (remaining) {
+            select_profile(candidates[--remaining]);
+            start_connect();
+        } else {
+            choosing = true;
+            s.scan_wanted = true;
+            s.scan_tries = 0;
+            set_scan_state(WIFI_SCAN_RUNNING);
+        }
     }
     // 配网还在进行时不关热点; 断线期间也不关.
     if (s.ap_on && s.ap_off_at_ms && now >= s.ap_off_at_ms) {
@@ -632,6 +673,9 @@ static void publish(void)
     st.sta_configured = s.have_saved;
     st.sta_connected = s.phase == PH_CONNECTED;
     memcpy(st.sta_ssid, s.ssid, sizeof(st.sta_ssid));
+    for (size_t i = 0; i < profile_count; ++i) {
+        memcpy(st.saved_ssids[i], profiles[i].ssid, sizeof(profiles[i].ssid));
+    }
     st.ap_on = s.ap_on;
     memcpy(st.ap_ssid, s_ap_ssid, sizeof(st.ap_ssid));
     snprintf(st.mode, sizeof(st.mode), "%s",
@@ -712,7 +756,7 @@ static esp_err_t post(msg_type_t type)
 
 // ---- 对外接口 --------------------------------------------------------------
 
-esp_err_t wifi_mgr_connect(const char *ssid, const char *password)
+esp_err_t wifi_mgr_connect(const char *ssid, const char *password, bool saved)
 {
     if (!s_started) {
         return ESP_ERR_INVALID_STATE;
@@ -724,6 +768,7 @@ esp_err_t wifi_mgr_connect(const char *ssid, const char *password)
     memset(&s_pending, 0, sizeof(s_pending));
     memcpy(s_pending.ssid, ssid, strlen(ssid));
     memcpy(s_pending.pass, password, strlen(password));
+    use_saved = saved;
     s_pending.valid = true;
     unlock();
     const esp_err_t err = post(MSG_CONNECT);
@@ -784,11 +829,6 @@ void wifi_mgr_get_status(wifi_mgr_status_t *out)
     unlock();
 }
 
-void wifi_mgr_get_ap_password(char *buf, size_t size)
-{
-    snprintf(buf, size, "%s", s_ap_pass);
-}
-
 esp_err_t wifi_mgr_start(void)
 {
     s_queue = xQueueCreate(8, sizeof(msg_t));
@@ -818,15 +858,8 @@ esp_err_t wifi_mgr_start(void)
     uint8_t mac[6] = { 0 };
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(s_ap_ssid, sizeof(s_ap_ssid), "Wuhuaqi-%02X%02X", mac[4], mac[5]);
-    load_or_create_ap_password();
 
-    s.have_saved = load_credentials(s.ssid, s.pass) && s.ssid[0] != '\0';
-    if (s.have_saved && !wifi_mgr_credentials_valid(s.ssid, s.pass)) {
-        ESP_LOGW(TAG, "保存的 WiFi 配置格式不对, 本次不使用 (数据保留, 重新配网时覆盖)");
-        s.have_saved = false;
-        memset(s.ssid, 0, sizeof(s.ssid));
-        memset(s.pass, 0, sizeof(s.pass));
-    }
+    s.have_saved = load_profiles();
 
     esp_netif_ip_info_t ap_ip = { 0 };
     esp_netif_get_ip_info(s_ap_netif, &ap_ip);
@@ -847,7 +880,7 @@ esp_err_t wifi_mgr_start(void)
         ESP_LOGI(TAG, "已保存路由器 %s, 开始连接", s.ssid);
     } else {
         ap_set(true);
-        ESP_LOGI(TAG, "没有保存的 WiFi: 请连接热点 %s, 密码用串口命令 wifi 查看", s_ap_ssid);
+        ESP_LOGI(TAG, "没有保存的 WiFi: 请连接热点 %s, 无需密码", s_ap_ssid);
     }
     publish();
     ESP_RETURN_ON_FALSE(xTaskCreate(wifi_task, "wifi_mgr", 5120, NULL, 5, NULL) == pdPASS,

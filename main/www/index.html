@@ -201,13 +201,37 @@
       <div class="card-head"><h2>已接雾化片</h2><div class="picks" id="chPicks"></div></div>
       <p class="note">只点亮真正接了雾化片的通道, 其余的在下面变灰. 没接的通道空载输出会损坏驱动板, 所以任何方式都打不开它.</p>
     </article>
-    <div class="grid grid-2 grid-ch" id="mistChannels"></div>
-    <div class="section"><h2>一键模式</h2></div>
-    <div class="grid" id="presets"></div>
-    <div class="section"><h2>调试与保养</h2></div>
-    <div class="grid">
-      <article class="card">
-        <div class="card-head"><h2>找最佳频率</h2><span class="state" id="swChip">—</span></div>
+    <article class="card gap" id="engineCard" hidden>
+      <div class="card-head"><h2>四缸引擎</h2><button type="button" class="btn btn-small" id="motorMode" aria-expanded="false">进入模式</button></div>
+      <div id="motorPanel" hidden>
+        <div class="motorDash">
+          <svg viewBox="0 0 320 155" role="img" aria-label="模拟转速表">
+            <path d="M30 143 A130 130 0 0 1 290 143" stroke="#35435b" stroke-width="10" fill="none"/>
+            <path d="M280 93 A130 130 0 0 1 290 143" stroke="#fa655a" stroke-width="10" fill="none"/>
+            <path id="revArc" d="M30 143 A130 130 0 0 1 290 143" pathLength="100" stroke="#589fff" stroke-width="10" stroke-dasharray="0 100" fill="none"/>
+            <g id="revTicks"></g>
+            <text id="revValue" x="160" y="111" font-size="44" font-weight="800">0</text>
+            <text id="revState" x="160" y="134" font-size="12">RPM · 已熄火</text>
+          </svg>
+          <div id="pistons"></div>
+          <div id="fireText">点火顺序　1 → 3 → 4 → 2</div>
+        </div>
+        <div class="motorBtns"><button class="btn btn-primary" id="ignite">启动引擎</button><button class="btn" id="slowRev" aria-pressed="false">慢动作</button><button class="btn" id="holdRev" aria-pressed="false">定速巡航</button></div>
+        <div class="card-head"><label for="gas">油门</label><b id="gasValue">0%</b></div>
+        <input id="gas" type="range" min="0" max="100" value="0">
+        <div class="card-head"><label for="pulse">单次喷雾</label><b id="pulseValue">8 ms</b></div>
+        <input id="pulse" type="range" min="1" max="12" value="8">
+        <p class="note" id="motorHint"></p>
+        <p class="note">松开油门回怠速。先开巡航，再拖动油门，松手保持。巡航确认后，退出页面或断网仍会喷雾。普通模式离页停机，失联 3 秒停机。四路共用脉宽，保留各路频率、占空比和定时，任一路到时全停。</p>
+      </div>
+    </article>
+    <div id="mistChannels"></div>
+    <details class="card mist-tool">
+      <summary>一键模式</summary>
+      <div class="grid" id="presets"></div>
+    </details>
+    <details class="card mist-tool" id="sweepFold">
+      <summary>找最佳频率<span class="state" id="swChip">—</span></summary>
         <div id="swForm">
           <div class="field"><label for="swCh">通道</label><select class="input" id="swCh"></select></div>
           <div class="cols">
@@ -227,15 +251,13 @@
           <button class="btn btn-block" id="swStop" type="button">停止, 恢复原频率</button>
         </div>
         <p class="note">设备会打开这一路并逐步加频率, 你看着雾量, 最大时点保存.</p>
-      </article>
-      <article class="card">
-        <div class="card-head"><h2>清洗提醒</h2></div>
+    </details>
+    <details class="card mist-tool">
+      <summary>清洗提醒</summary>
         <div id="cleanRows"></div>
         <div id="cleanCfg"></div>
         <p class="note">按运行时长提醒, 不是检测水垢. 设为 0 表示不提醒.</p>
-      </article>
-    </div>
-    <p class="note">功率是相对输出量 (间歇输出的时间比例), 不是实测电功率. 滑块右上角的数值可以点击后直接输入.</p>
+    </details>
   </section>
 
   <!-- 页面三: 自动运行 -->
@@ -320,45 +342,36 @@
   <!-- 页面五: 网络管理 -->
   <section class="page" id="page-net" hidden>
     <div class="grid">
+      <article class="card wifi-card">
+        <div class="card-head"><h2>WiFi</h2><button class="btn btn-small" id="scanBtn" type="button">刷新</button></div>
+        <div id="joinedWifi" class="wifi-current" hidden></div>
+        <p class="note">附近网络 · 自动连接信号最强的已保存网络</p>
+        <div class="scan-list" id="scanList"></div>
+        <button class="btn btn-block" id="wifiOther" type="button">＋ 添加其他网络</button>
+        <p class="note">开放热点上的配网信息未加密，请在可信环境操作。</p>
+        <div class="result" id="wResult" hidden></div>
+      </article>
       <article class="card">
         <div class="card-head"><h2>当前连接</h2><span class="state" id="netChip">—</span></div>
-        <dl class="kv">
+        <details><summary>查看连接详情</summary><dl class="kv">
           <dt>WiFi 模式</dt><dd id="pMode">—</dd>
-          <dt>保存的路由器</dt><dd id="pSsid">—</dd>
+          <dt>当前连接目标</dt><dd id="pSsid">—</dd>
+          <dt>已保存（最多 5 个）</dt><dd id="pSaved">—</dd>
           <dt>连接状态</dt><dd id="pState">—</dd>
           <dt>IP 地址</dt><dd id="pIp">—</dd>
           <dt>信号</dt><dd id="pRssi">—</dd>
           <dt>热点</dt><dd id="pAp">—</dd>
           <dt>访问地址</dt><dd id="pUrls">—</dd>
-        </dl>
+        </dl></details>
       </article>
       <article class="card">
-        <div class="card-head"><h2>连接 WiFi</h2>
-          <button class="btn" id="scanBtn" type="button">扫描</button></div>
-        <div class="scan-list" id="scanList"><p class="note">点"扫描"查找附近的 WiFi, 或者直接在下面输入名称.</p></div>
-        <div class="field">
-          <label for="wSsid">WiFi 名称</label>
-          <input class="input" type="text" id="wSsid" enterkeyhint="next" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
-        </div>
-        <div class="field">
-          <label for="wPass">密码</label>
-          <div class="pass">
-            <input class="input" type="password" id="wPass" enterkeyhint="done" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
-            <button class="btn btn-small" id="wPassShow" type="button">显示</button>
-          </div>
-        </div>
-        <p class="note">隐藏的 WiFi 不会出现在列表里, 直接输入它的名称即可. 没有密码的 WiFi 把密码留空.</p>
-        <button class="btn btn-primary btn-block" id="wConnect" type="button">连接</button>
-        <div class="result" id="wResult" hidden></div>
-      </article>
-      <article class="card">
-        <div class="card-head"><h2>管理口令</h2><span class="state" id="keyChip">—</span></div>
-        <p class="note" id="keyNote">经路由器访问时, 修改设置需要管理口令. 口令每台设备不同, 用串口命令 admin 查看.</p>
+        <div class="card-head"><h2>固件升级口令</h2><span class="state" id="keyChip">—</span></div>
+        <p class="note" id="keyNote">热点和网页控制免密。仅升级固件需要口令，用串口命令 admin 查看。</p>
         <button class="btn" id="keyForget" type="button">让本浏览器忘记口令</button>
       </article>
       <article class="card">
         <div class="card-head"><h2>清除 WiFi</h2></div>
-        <p class="note">只删除保存的路由器名称和密码, 雾化参数和灯光设置不受影响. 清除后设备回到热点配网模式.</p>
+        <p class="note">删除全部已保存的路由器名称和密码, 雾化参数和灯光设置不受影响. 清除后设备回到热点配网模式。保存第 6 个网络时会替换最久未使用的网络。</p>
         <button class="btn btn-danger" id="wClear" type="button">清除已保存的 WiFi</button>
       </article>
     </div>
@@ -415,15 +428,34 @@
 </div>
 <div class="modal" id="keyModal" hidden>
   <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="keyTitle">
-    <h3 id="keyTitle">输入管理口令</h3>
-    <p id="keyText">修改设置需要管理口令. 用串口命令 admin 查看, 共 10 个字符.</p>
+    <h3 id="keyTitle">输入固件升级口令</h3>
+    <p id="keyText">升级固件需要固件升级口令. 用串口命令 admin 查看, 共 10 个字符.</p>
     <div class="field">
-      <input class="input" type="password" id="keyInput" enterkeyhint="done" maxlength="10" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="管理口令">
+      <input class="input" type="password" id="keyInput" enterkeyhint="done" maxlength="10" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="固件升级口令">
     </div>
     <div class="modal-actions">
       <button class="btn" id="keyCancel" type="button">取消</button>
       <button class="btn btn-primary" id="keyOk" type="button">确定</button>
     </div>
+  </div>
+</div>
+<div class="modal" id="wifiModal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="wifiTitle">
+    <h3 id="wifiTitle">加入网络</h3>
+        <div class="field">
+          <label for="wSsid">WiFi 名称</label>
+          <input class="input" type="text" id="wSsid" enterkeyhint="next" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="wPass">密码</label>
+          <div class="pass">
+            <input class="input" type="password" id="wPass" enterkeyhint="done" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button class="btn btn-small" id="wPassShow" type="button">显示</button>
+          </div>
+        </div>
+        <p class="note">隐藏的 WiFi 不会出现在列表里, 直接输入它的名称即可. 没有密码的 WiFi 把密码留空.</p>
+        <div class="modal-actions"><button class="btn" id="wifiCancel" type="button">取消</button>
+          <button class="btn btn-primary" id="wConnect" type="button">加入</button></div>
   </div>
 </div>
 <div class="toast" id="toast" hidden></div>

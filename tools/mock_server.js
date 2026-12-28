@@ -24,15 +24,14 @@ const MODES = ['status', 'off', 'solid', 'breathe', 'rainbow', 'aurora', 'ocean'
 const ch = GPIOS.map(() => ({ on: false, freq: 108000, duty: 30, power: 100, timer: 0, deadline: 0, reason: 'none' }));
 const water = { ok: true, guard: true, trips: 0, last: null };
 const led = { mode: 'status', color: '#20A0FF', brightness: 24 };
-const wifi = { ssid: '', connected: false, try: { state: 'idle', ssid: '', reason: 0, message: '' }, scan: 'idle', scanAt: 0 };
+const wifi = { saved: [], ssid: '', connected: false, try: { state: 'idle', ssid: '', reason: 0, message: '' }, scan: 'idle', scanAt: 0 };
 let saveUntil = 0;
 let offlineUntil = 0;
-let authRequired = false;
 const ADMIN_KEY = 'testkey123';
 
 // ---- 自动运行. 时间加快 20 倍: 这里的 1 分钟只有 3 秒 ----
 const MIN = 3000;
-const auto = { mode: 'off', phase: 'idle', last_end: 'none', phase_left_s: 0, ends_in_s: 0, channels: 1,
+const auto = { mode: 'off', phase: 'idle', last_end: 'none', phase_left_s: 0, ends_in_s: 0, channels: process.env.ATOMIZER_DEMO === '1' ? 15 : 1,
   target_rh: 55, hyst_rh: 3, cycle_on_min: 5, cycle_off_min: 10, clean_hours: 20, save_failed: false, schedule_on: false,
   slots: [0, 1, 2, 3].map(() => ({ on: false, mode: 'cycle', days: 127, start_min: 480, end_min: 540 })),
   presets: [[25, 480], [60, 0], [100, 60]].map(([p, t]) => GPIOS.map(() => ({ duty_pct: 0, power_pct: p, timer_min: t }))),
@@ -91,6 +90,7 @@ function autoTick() {
   });
 }
 const needStart = (res) => {
+  if (engine.run) { fail(res,409,'engine_busy','请先停止四缸引擎'); return false; }
   if (blocked()) { fail(res, 409, 'water_low', '缺水或探头开路, 缺水保护已禁止开启. 请加水后重试'); return false; }
   if (!auto.channels) { fail(res, 409, 'not_enabled', '通道没有标记为已接雾化片, 不能开启'); return false; }
   return true;
@@ -100,7 +100,24 @@ const uptime = () => Math.floor((Date.now() - boot) / 1000);
 const blocked = () => water.guard && !water.ok;
 const actualFreq = (f) => Math.round(80e6 / Math.round(80e6 / f));
 
+const engine = {run:false,rpm:0,pulse:8,slow:false,cruise:false,throttle:0,slot:0};
+let lease=0, cycle=0, lastTick=Date.now();
+function endMotor(){
+  engine.run=false; engine.cruise=false; engine.rpm=0;
+  ch.forEach(c=>turnOff(c,'user'));
+}
 function tick() {
+  if (engine.run) {
+    if (!water.ok || (!engine.cruise && Date.now()>lease) || auto.channels!==15 || ch.some(c=>!c.on)) endMotor();
+    else {
+      const target=engine.slow?60+Math.round(engine.throttle*2.4):800+engine.throttle*72;
+      engine.rpm+=Math.max(-300,Math.min(400,target-engine.rpm));
+      const now=Date.now();
+      cycle=(cycle+engine.rpm*Math.min(100,now-lastTick)/30000)%4;
+      lastTick=now;
+      engine.slot=Math.floor(cycle);
+    }
+  }
   ch.forEach((c) => {
     if ((c.on || c.auto) && blocked()) { turnOff(c, 'water'); water.trips++; water.last = uptime(); }
     if (c.on && c.deadline && Date.now() >= c.deadline) turnOff(c, 'timer');
@@ -135,7 +152,7 @@ function ledJson() {
 function wifiJson() {
   const sta = wifi.connected;
   return { started: true, mode: sta ? 'AP+STA' : 'AP', sta_configured: !!wifi.ssid, sta_connected: sta,
-    sta_ssid: wifi.ssid, sta_ip: sta ? '192.168.1.57' : '', rssi: sta ? -58 : null, retry_in_s: 0,
+    saved_ssids: wifi.saved, sta_ssid: wifi.ssid, sta_ip: sta ? '192.168.1.57' : '', rssi: sta ? -58 : null, retry_in_s: 0,
     ap_on: true, ap_ssid: 'Wuhuaqi-A1B2', ap_ip: '192.168.4.1', ap_clients: 1, ap_off_in_s: sta ? 90 : 0,
     ap_domain: 'wuhuaqi.com', mdns_host: sta ? 'wuhuaqi.local' : '', connect: wifi.try };
 }
@@ -173,7 +190,21 @@ const post = {
     }
     send(res, 200, { ok: true, channel: channelJson(c, b.ch) });
   },
+  '/api/engine'(b,res) {
+    if (!isInt(b.action,0,2) || (b.action && (!isInt(b.pulse,1,12) || !isInt(b.throttle,0,100) ||
+        typeof b.slow!=='boolean' || typeof b.cruise!=='boolean'))) return fail(res,400,'bad_engine','引擎参数无效');
+    if (b.action===0) { if(engine.run) endMotor(); }
+    else {
+      if(!water.ok || auto.channels!==15 || (b.action===1 ? auto.mode!=="off" || auto.sweep.active || ch.some(c=>c.on || c.auto) : !engine.run))
+        return fail(res,409,'busy','请确认有水、四路已接且未被占用');
+      if(b.action===1){ ch.forEach(turnOn); engine.rpm=b.slow?60:200; cycle=0; lastTick=Date.now(); }
+      Object.assign(engine,{run:true,slow:b.slow,throttle:b.throttle,cruise:b.cruise,pulse:b.pulse});
+      lease=Date.now()+3000;
+    }
+    send(res,200,{ok:true});
+  },
   '/api/channels/all'(b, res) {
+    if (engine.run && b.on===false) endMotor();
     if (typeof b.on !== 'boolean') return fail(res, 400, 'bad_on', 'on 必填');
     if (b.on && blocked()) return fail(res, 409, 'water_low', '缺水或探头开路, 缺水保护已禁止开启. 请加水后重试');
     if (b.on && !needStart(res)) return undefined;
@@ -272,6 +303,7 @@ const post = {
         wifi.try = { state: 'failed', ssid: b.ssid, reason: 15, message: '密码错误' };
       } else {
         wifi.try = { state: 'success', ssid: b.ssid, reason: 0, message: '' };
+        wifi.saved = [b.ssid, ...wifi.saved.filter(x => x !== b.ssid)].slice(0,5);
         wifi.ssid = b.ssid;
         wifi.connected = true;
       }
@@ -280,6 +312,7 @@ const post = {
   },
   '/api/wifi/clear'(b, res) {
     if (b.confirm !== true) return fail(res, 400, 'confirm_required', '清除 WiFi 必须带 "confirm":true');
+    wifi.saved = [];
     wifi.ssid = '';
     wifi.connected = false;
     wifi.try = { state: 'idle', ssid: '', reason: 0, message: '' };
@@ -291,11 +324,11 @@ let otaPart = 'ota_0';
 let mockFw = 'MOCK';
 
 const get = {
-  '/api/status': () => ({ ok: true, device: '雾化器', firmware: 'MOCK', channels: ch.map(channelJson), limits: LIM,
+  '/api/status': () => ({ ok: true, device: '雾化器', engine, firmware: 'MOCK', channels: ch.map(channelJson), limits: LIM,
     water: waterJson(), led: ledJson(), wifi: wifiJson(), sys: memJson(), auto, event_seq: seq,
     sensor: { model: 'SHT4x', valid: sensor.ok, temp_c: sensor.ok ? sensor.temp : null, rh_pct: sensor.ok ? Math.round(sensor.rh * 10) / 10 : null },
     clock: { source: clock, epoch: clock === 'none' ? 0 : Math.floor(Date.now() / 1000) },
-    save: Date.now() < saveUntil ? 'pending' : 'saved', auth_required: authRequired }),
+    save: Date.now() < saveUntil ? 'pending' : 'saved', auth_required: false }),
   '/api/events': () => ({ ok: true, events }),
   '/api/system': () => Object.assign(memJson(), { ok: true, chip: 'ESP32-S3', chip_revision: 2, cores: 2,
     firmware: mockFw, idf: 'v6.0.2', flash_size: 16777216, psram_size: 8388608, app_size: 1153000,
@@ -328,14 +361,13 @@ http.createServer((req, res) => {
   if (p === '/mock/rh') { sensor.rh = Number(url.searchParams.get('v')); return send(res, 200, sensor); }
   if (p === '/mock/posts') return send(res, 200, { posts });
   if (p === '/mock/offline') { offlineUntil = Date.now() + 1000 * Number(url.searchParams.get('s') || 10); return send(res, 200, { ok: true }); }
-  if (p === '/mock/auth') { authRequired = url.searchParams.get('on') === '1'; return send(res, 200, { ok: true, authRequired }); }
   if (p.startsWith('/api/') && Date.now() < offlineUntil) return req.socket.destroy();
 
   // 模拟无线升级: 收完文件, 检查第一个字节, 然后"重启" 6 秒.
   if (req.method === 'POST' && p === '/api/ota') {
     if (req.headers['x-requested-with'] !== 'wuhuaqi') return fail(res, 403, 'bad_client', '缺少 X-Requested-With 请求头');
     if (!String(req.headers['content-type']).startsWith('application/octet-stream')) return fail(res, 415, 'bad_type', '请求体的 Content-Type 不对');
-    if (authRequired && req.headers['x-admin-key'] !== ADMIN_KEY) return fail(res, 401, 'bad_key', '管理口令不对');
+    if (req.headers['x-admin-key'] !== ADMIN_KEY) return fail(res, 401, 'bad_key', '管理口令不对');
     let size = 0;
     let first = -1;
     req.on('data', (d) => {         // 放慢接收, 接近真机的上传速度, 能看清进度条
@@ -360,7 +392,7 @@ http.createServer((req, res) => {
   if (req.method === 'POST' && post[p]) {
     if (req.headers['x-requested-with'] !== 'wuhuaqi') return fail(res, 403, 'bad_client', '缺少 X-Requested-With 请求头');
     if (!String(req.headers['content-type']).startsWith('application/json')) return fail(res, 415, 'bad_type', '请求体必须是 application/json');
-    if (authRequired) {
+    if (p === '/api/auth/check') {
       const key = req.headers['x-admin-key'];
       if (!key) return fail(res, 401, 'auth_required', '需要管理口令. 口令用串口命令 admin 查看');
       if (key !== ADMIN_KEY) return fail(res, 401, 'bad_key', '管理口令不对');

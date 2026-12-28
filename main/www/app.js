@@ -127,7 +127,7 @@ function closeModal(result) {
 }
 
 // ---- 管理口令 --------------------------------------------------------------
-// 经路由器访问时, 修改类请求要带口令. 验证通过后记在本浏览器里.
+// 仅升级固件时使用口令。
 
 let adminKey = '';
 try { adminKey = localStorage.getItem('adminKey') || ''; } catch (e) { /* 无痕模式: 只在本次生效 */ }
@@ -143,7 +143,7 @@ function storeKey(key) {
 let keyResolve = null;
 function askKey(wrong) {
   $('keyText').textContent = wrong ? '口令不对, 请重新输入. 注意区分相似的字符.'
-    : '修改设置需要管理口令. 用串口命令 admin 查看, 共 10 个字符.';
+    : '升级固件需要口令. 用串口命令 admin 查看, 共 10 个字符.';
   $('keyText').className = wrong ? 'is-err' : '';
   $('keyInput').value = '';
   $('keyModal').hidden = false;
@@ -174,7 +174,7 @@ async function api(method, path, body) {
       if (e.code === 'bad_key' && adminKey) wrong = true;
       storeKey('');
       const key = await askKey(wrong);
-      if (key === null) throw new Error('没有输入管理口令, 设置未修改');
+      if (key === null) throw new Error('没有输入管理口令, 升级已取消');
       storeKey(key);
       wrong = true;
     }
@@ -188,7 +188,7 @@ async function apiOnce(method, path, body) {
     const opt = { method, signal: ctl.signal, cache: 'no-store' };
     if (method === 'POST') {
       opt.headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'wuhuaqi' };
-      if (adminKey) opt.headers['X-Admin-Key'] = adminKey;
+      if (adminKey && path === '/api/auth/check') opt.headers['X-Admin-Key'] = adminKey;
       opt.body = JSON.stringify(body || {});
     }
     const res = await fetch(path, opt);
@@ -240,6 +240,7 @@ function setOnline(isOnline) {
   setChip($('footState'), isOnline ? '在线 · 自动刷新' : '离线 · 正在重试', isOnline ? 'ok' : 'danger');
   setHidden($('bnOffline'), isOnline || !st);
   if (!isOnline) {
+    if (speed) resetMotor();
     if (st) {
       const ago = Math.round((Date.now() - lastOkAt) / 1000);
       setText($('bnOfflineText'), '下面是 ' + fmtDuration(ago) + '前的数据, 不是实时状态. 正在重试…');
@@ -332,7 +333,7 @@ function liveSender(path, bodyOf) {
   };
   return {
     push(v) {
-      if (!st || !online || (st.auth_required && !adminKey)) return;    // 口令等松手时再问
+      if (!st || !online) return;
       used = true;
       next = v;
       if (!running) running = loop().finally(() => { running = null; });
@@ -484,21 +485,24 @@ function pairField(card, id, label, unit, min, max, step) {
 
 function buildMistCard(c, limits) {
   const ch = c.ch;
-  const card = el('article', 'card');
-  const head = el('div', 'ch-head big');
+  const card = el('article', 'card mist-row');
+  const fold = el('details', 'mist-fold');
+  fold.setAttribute('name', 'mist-channel');
+  const head = el('summary');
+  const stateB = el('span', 'mist-status');
+  head.append(el('strong', '', '通道 ' + c.name), stateB);
   const sw = el('input', 'switch');
   sw.type = 'checkbox';
   sw.setAttribute('aria-label', c.name + ' 开关');
-  head.append(el('h2', '', '通道 ' + c.name), sw);
-  const stateB = el('span', '', '—');
-  const sub = el('div', 'ch-gpio', 'GPIO ' + c.gpio + ' · ');
-  sub.append(stateB);
-  card.append(head, sub);
+  const panel = el('div', 'mist-body');
+  panel.append(el('div', 'ch-gpio', 'GPIO ' + c.gpio));
+  fold.append(head, panel);
+  card.append(fold, sw);
 
   const fMin = limits.freq_min_hz / 1000, fMax = limits.freq_max_hz / 1000;
-  const freq = pairField(card, 'freq' + ch, '频率', 'kHz', fMin, fMax, 0.1);
-  const duty = pairField(card, 'duty' + ch, '占空比', '%', limits.duty_min_pct, limits.duty_max_pct, 1);
-  const power = pairField(card, 'power' + ch, '功率', '%', 0, limits.power_max_pct, 1);
+  const freq = pairField(panel, 'freq' + ch, '频率', 'kHz', fMin, fMax, 0.1);
+  const duty = pairField(panel, 'duty' + ch, '占空比', '%', limits.duty_min_pct, limits.duty_max_pct, 1);
+  const power = pairField(panel, 'power' + ch, '功率', '%', 0, limits.power_max_pct, 1);
 
   const tField = el('div', 'field');
   const tLabel = el('label', '', '定时关闭');
@@ -525,7 +529,7 @@ function buildMistCard(c, limits) {
   tNum.hidden = true;
   tPair.append(tNum, sel);      // 数字框在前: 隐藏时样式让下拉框占满整行
   tField.append(tLabel, tPair);
-  card.append(tField);
+  panel.append(tField);
 
   const foot = el('div', 'ch-foot');
   const remainB = el('b', '', '--:--');
@@ -535,7 +539,7 @@ function buildMistCard(c, limits) {
   const f2 = el('span', '', '停机原因: ');
   f2.append(reasonB);
   foot.append(f1, f2);
-  card.append(foot);
+  panel.append(foot);
   $('mistChannels').append(card);
 
   const cur = () => st.channels[ch];
@@ -651,6 +655,7 @@ function renderChannels() {
     h.bar.classList.toggle('idle', c.state !== 'running');
 
     const m = mistCards[i];
+    if (!c.enabled) m.card.querySelector('details').open = false;
     m.card.inert = !c.enabled;              // 没接雾化片的通道: 变灰, 不能操作
     m.card.classList.toggle('is-unused', !c.enabled);
     homeCards[i].card.classList.toggle('is-unused', !c.enabled);
@@ -674,6 +679,7 @@ function renderChannels() {
       if (!preset) m.tNum.value = c.timer_min;
     }
     setText(m.stateB, info.text);
+    m.stateB.dataset.kind = info.kind;
     setText(m.remainB, remain);
     setText(m.reasonB, reason);
   });
@@ -826,6 +832,17 @@ function renderWifi() {
 
   setText($('nMode'), mode); setText($('pMode'), mode);
   setText($('nSsid'), ssid); setText($('pSsid'), ssid);
+  const joined = w.sta_connected ? w.sta_ssid : '';
+  setHidden($('joinedWifi'), !joined);
+  setText($('joinedWifi'), '✓  ' + joined + ' · 已连接');
+  const listKey = JSON.stringify([joined, w.saved_ssids]);
+  if (listKey !== wifiListKey && nearby) renderScan(nearby);
+  wifiListKey = listKey;
+  if (!$('page-net').hidden && online && !autoScanned) {
+    autoScanned = true;
+    $('scanBtn').click();
+  }
+  setText($('pSaved'), (w.saved_ssids || []).join('、') || '暂无');
   setText($('nIp'), ip); setText($('pIp'), ip);
   setText($('nRssi'), rssi); setText($('pRssi'), rssi);
   setText($('nAp'), ap); setText($('pAp'), ap);
@@ -834,14 +851,7 @@ function renderWifi() {
   fillUrls($('pUrls'), w);
   $('wClear').disabled = !w.sta_configured;
 
-  // 管理口令
-  if (!st.auth_required) {
-    setChip($('keyChip'), '当前不需要', 'ok');
-    setText($('keyNote'), '你是从本机热点访问的, 修改设置不需要管理口令. 经路由器访问时需要, 口令用串口命令 admin 查看.');
-  } else {
-    setChip($('keyChip'), adminKey ? '本浏览器已保存' : '尚未输入', adminKey ? 'ok' : 'warn');
-    setText($('keyNote'), '经路由器访问时, 修改设置需要管理口令. 口令每台设备不同, 用串口命令 admin 查看; 第一次修改设置时会要求输入.');
-  }
+  setChip($('keyChip'), adminKey ? '本浏览器已保存' : '尚未输入', adminKey ? 'ok' : 'warn');
   $('keyForget').disabled = !adminKey;
 
   // 配网结果
@@ -894,12 +904,16 @@ function renderSystem() {
 }
 
 function render() {
+  renderMotor();
   if (!st) return;
   renderChannels();
   renderWater();
   renderLed();
   renderWifi();
   renderAuto();
+  if (st.engine && st.engine.run) {
+    for (const id of ['runHumidity','runCycle','swStart']) $(id).disabled=true;
+  }
   // 运行时间和内存每秒随状态更新; 其余系统信息来自 /api/system.
   setText($('sUp'), fmtDuration(st.sys.uptime_s));
   setText($('tUp'), fmtUptime(st.sys.uptime_s));
@@ -1149,8 +1163,8 @@ function renderAuto() {
     setIfFree('slot' + i, u.mode, x.mode);
     u.dayBtns.forEach((b, d) => b.classList.toggle('active', !!(x.days & (1 << d))));
   });
-  // 能上网时设备自己校时. 不能上网时用手机的时间补一次, 不为这件事弹口令框.
-  if (c.source === 'none' && !clockTried && st.sys.uptime_s > 20 && (!st.auth_required || adminKey)) {
+  // 无网络时用手机时间校时。
+  if (c.source === 'none' && !clockTried && st.sys.uptime_s > 20) {
     clockTried = true;
     apiOnce('POST', '/api/clock', { epoch: Math.round(Date.now() / 1000) }).catch(() => {});
   }
@@ -1173,6 +1187,7 @@ function renderAuto() {
   });
   const sw = a.sweep;
   setHidden($('swForm'), sw.active);
+  if (sw.active && $('swRun').hidden) $('sweepFold').open = true;
   setHidden($('swRun'), !sw.active);
   setChip($('swChip'), sw.active ? '正在扫 ' + st.channels[sw.ch].name : '未开始', sw.active ? 'ok' : 'off');
   if (sw.active) {
@@ -1337,7 +1352,32 @@ function bindLed() {
 
 // ---- 网络 ------------------------------------------------------------------
 
+let nearby = null;
+let wifiListKey = '';
+let autoScanned = false;
+
+function openWifi(ap) {
+  $('wifiTitle').textContent = ap ? '加入 ' + ap.ssid : '添加其他网络';
+  $('wSsid').value = ap ? ap.ssid : '';
+  $('wSsid').closest('.field').hidden = !!ap;
+  $('wPass').closest('.field').hidden = !!ap && !ap.secure;
+  $('wPass').value = '';
+  $('wPass').type = 'password';
+  $('wPassShow').textContent = '显示';
+  $('wifiModal').hidden = false;
+  $(ap ? (ap.secure ? 'wPass' : 'wConnect') : 'wSsid').focus();
+}
+
+function closeWifi() {
+  $('wifiModal').hidden = true;
+  $('wPass').value = '';
+}
+
 function renderScan(data) {
+  nearby = data;
+  const w = st ? st.wifi : {};
+  const saved = w.saved_ssids || [];
+
   const list = $('scanList');
   list.textContent = '';
   if (data.state === 'scanning') {
@@ -1348,11 +1388,12 @@ function renderScan(data) {
     list.append(el('p', 'note', '扫描失败, 请稍后再试.'));
     return;
   }
-  if (!data.results.length) {
-    list.append(el('p', 'note', '没有找到 WiFi. 隐藏的 WiFi 请直接输入名称.'));
+  const networks = data.results.filter(a => !w.sta_connected || a.ssid !== w.sta_ssid).sort((a,b) => b.rssi - a.rssi);
+  if (!networks.length) {
+    list.append(el('p', 'note', '没有发现其他网络'));
     return;
   }
-  data.results.forEach((ap) => {
+  networks.forEach((ap) => {
     const item = el('button', 'scan-item');
     item.type = 'button';
     const bars = el('span', 'bars');
@@ -1368,13 +1409,15 @@ function renderScan(data) {
       svg.append(use);
       meta.prepend(svg);
     }
-    item.append(bars, el('span', 'scan-name', ap.ssid), meta);
-    item.addEventListener('click', () => {
-      list.querySelectorAll('.scan-item').forEach((x) => x.classList.remove('active'));
-      item.classList.add('active');
-      $('wSsid').value = ap.ssid;
-      $('wPass').value = '';
-      if (ap.secure) $('wPass').focus();
+    const known = saved.includes(ap.ssid);
+    const label = el('span', 'scan-name', ap.ssid);
+    label.append(el('small', 'wifi-sub', known ? '已保存' : ap.secure ? '需要密码' : '开放网络'));
+    item.append(bars, label, meta);
+    item.addEventListener('click', async () => {
+      if (!known) return openWifi(ap);
+      item.disabled = true;
+      await submit('/api/wifi/connect', { ssid: ap.ssid, saved: true }, '正在连接 ' + ap.ssid);
+      item.disabled = false;
     });
     list.append(item);
   });
@@ -1399,6 +1442,12 @@ async function pollScan(deadline) {
 }
 
 function bindNet() {
+  $('wifiOther').onclick = () => openWifi(null);
+  $('wifiCancel').onclick = closeWifi;
+  document.addEventListener('keydown', e => {
+    if (!$('wifiModal').hidden && e.key === 'Escape') closeWifi();
+  });
+  $('wPass').onkeydown = e => { if (e.key === 'Enter') $('wConnect').click(); };
   $('scanBtn').addEventListener('click', async () => {
     $('scanBtn').disabled = true;
     renderScan({ state: 'scanning', results: [] });
@@ -1426,6 +1475,10 @@ function bindNet() {
       toast('请输入 WiFi 名称 (最长 32 字节)', true);
       return;
     }
+    if ($('wSsid').closest('.field').hidden && !$('wPass').closest('.field').hidden && !pass) {
+      toast('请输入密码', true);
+      return;
+    }
     const hexKey = /^[0-9a-fA-F]{64}$/.test(pass);
     if (pass.length !== 0 && !hexKey && (pass.length < 8 || pass.length > 63)) {
       toast('密码应为 8 ~ 63 个字符; 没有密码的 WiFi 请留空', true);
@@ -1435,6 +1488,7 @@ function bindNet() {
     const ok = await submit('/api/wifi/connect', { ssid, password: pass }, '已开始连接');
     $('wConnect').disabled = false;
     if (ok) {
+      closeWifi();
       $('wPass').value = '';
       $('wPass').type = 'password';
       $('wPassShow').textContent = '显示';
@@ -1443,7 +1497,7 @@ function bindNet() {
 
   $('wClear').addEventListener('click', async () => {
     const yes = await confirmDialog('清除已保存的 WiFi?',
-      '设备会断开路由器并回到热点配网模式, 需要连接热点 ' + (st ? st.wifi.ap_ssid : '') +
+      '将删除全部已保存的 WiFi。设备会断开路由器并回到热点配网模式, 需要连接热点 ' + (st ? st.wifi.ap_ssid : '') +
       ' 才能继续访问.\n雾化参数和灯光设置不受影响.', '清除');
     if (yes) submit('/api/wifi/clear', { confirm: true }, '已清除 WiFi');
   });
@@ -1638,6 +1692,7 @@ document.querySelectorAll('#tabs a').forEach((a) => {
 });
 function showPage() {
   const name = PAGES.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home';
+  if (name !== 'net') autoScanned = false;
   PAGES.forEach((p) => { $('page-' + p).hidden = p !== name; });
   $('statusbar').hidden = name === 'home';      // 总览页自己有水位和网络的大字
   document.querySelectorAll('#tabs a').forEach((a) => {
@@ -1673,6 +1728,218 @@ function bindTheme() {
     toast('主题: ' + THEME_TEXT[theme]);
   });
 }
+
+// 四缸引擎。浏览器仅显示相位和发送油门，不负责 PWM 时序。
+const order = [0, 2, 3, 1];
+let motorDirty = false, motorEditing = false;
+let driving = false, slowRev = false, cruise = false, sending = false;
+let phase = 0, speed = 0, lastFrame = 0, frame = 0;
+const cylinders = Array.from({length:4}, (_, i) => {
+  const box = el('div'), bore = el('i'), piston = el('b');
+  bore.append(piston);
+  box.append(bore, 'P' + (i+1));
+  $('pistons').append(box);
+  return {box,piston};
+});
+function marks() {
+  $('revTicks').replaceChildren();
+  for (let i=0; i<=8; i++) {
+    const t = document.createElementNS('http://www.w3.org/2000/svg','text');
+    t.setAttribute('x',160-108*Math.cos(i*Math.PI/8));
+    t.setAttribute('y',147-108*Math.sin(i*Math.PI/8));
+    t.setAttribute('font-size','11');
+    t.textContent = Math.round(i*(slowRev ? 37.5 : 1000));
+    $('revTicks').append(t);
+  }
+}
+function drawMotor(now) {
+  frame = 0;
+  if ($('motorPanel').hidden || $('page-mist').hidden) return;
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (speed && !reduced) phase = (phase + Math.min(60,now-lastFrame)*Math.min(speed,150)/30000)%4;
+  lastFrame = now;
+  cylinders.forEach(({box,piston},i) => {
+    const y = 16*(1-Math.cos(phase*Math.PI)*(i===0 || i===3 ? 1 : -1));
+    piston.style.transform = 'translateY('+y+'px)';
+    box.classList.toggle('firing', speed>0 && order[Math.floor(phase)]===i && phase%1<0.48);
+  });
+  if (speed && !reduced) frame = requestAnimationFrame(drawMotor);
+}
+function dashboard() {
+  $('gasValue').textContent = $('gas').value+'%';
+  $('holdRev').textContent=cruise?'解除定速':'定速巡航';
+  $('pulseValue').textContent = $('pulse').value+' ms';
+  $('holdRev').setAttribute('aria-pressed',cruise);
+  $('slowRev').setAttribute('aria-pressed',slowRev);
+  $('revValue').textContent = speed;
+  $('revState').textContent = 'RPM · '+(!speed?'已熄火':speed>=8000?'限转':slowRev?'慢动作':cruise?'巡航':'运行中');
+  $('revArc').setAttribute('stroke-dasharray', Math.min(100,speed/(slowRev?3:80))+' 100');
+  $('revArc').setAttribute('stroke',speed>=7000?'#fa655a':'#589fff');
+  $('fireText').textContent = '1 → 3 → 4 → 2'+(speed?'　每 '+(30000/speed).toFixed(1)+' ms 点火'+(speed>150?' · 动画慢放':''):'　点火顺序');
+  if (!frame && !$('motorPanel').hidden) frame=requestAnimationFrame(drawMotor);
+}
+function renderMotor() {
+  if (!st) return;
+  const m = st.engine;
+  const ready = st.channels.length===4 && st.channels.every(c=>c.enabled);
+  setHidden($('engineCard'), !ready || !m);
+  if (!ready || !m) {
+    if (driving) resetMotor();
+    if (!$('motorPanel').hidden) setPanel(false);
+    return;
+  }
+  if (!m.run && (driving || cruise)) resetMotor();
+  if (m.run && $('motorPanel').hidden) setPanel(true);
+  // 已确认巡航时从设备恢复参数，不让后台标签页反复写回旧油门。
+  if (m.run && !sending && !motorDirty && !motorEditing && (!driving || cruise)) {
+    driving = !!m.cruise;
+    $('gas').value=m.throttle;
+    $('pulse').value=m.pulse;
+    cruise=m.cruise;
+    slowRev=m.slow;
+    marks();
+  }
+  if (!speed || (m.rpm<=150 && Math.floor(phase)!==m.slot)) phase=m.slot || 0;
+  speed=m.run && online ? m.rpm : 0;
+  const busy=st.channels.some(c=>c.on || c.automatic) || st.auto.mode!=='off' || st.auto.sweep.active;
+  $('ignite').disabled=!m.run && (!ready || !st.water.level_ok || busy);
+  $('ignite').textContent=m.run?'立即熄火':'启动引擎';
+  $('ignite').classList.toggle('btn-danger',m.run);
+  $('gas').disabled=$('holdRev').disabled=!driving;
+  if (driving && !frame) frame=requestAnimationFrame(drawMotor);
+  $('slowRev').disabled=m.run;
+  $('pulse').disabled=m.run && !driving;
+  $('motorMode').disabled=m.run;
+  $('motorHint').textContent=m.run && cruise ?
+    (sending || motorDirty ? '正在同步巡航设置…' : '定速巡航中 · 关闭网页或断网后仍会喷雾，点立即熄火停止。') : m.run?'引擎接管四路，独立功率暂不参与调制。':!st.water.level_ok?'请先加水。':busy?'先停止各通道及自动运行。':slowRev?'慢动作 60～300 RPM':'怠速 800 RPM · 限转 8000 RPM';
+  dashboard();
+}
+function setPanel(open) {
+  $('motorPanel').hidden=!open;
+  $('motorMode').textContent=open?'返回独立控制':'进入模式';
+  $('motorMode').setAttribute('aria-expanded',open);
+  $('mistChannels').hidden=open;
+  $('allOn').hidden=open;
+  dashboard();
+}
+function resetMotor() {
+  driving=false;
+  motorDirty=motorEditing=false;
+  cruise=false;
+  $('gas').value=0;
+  speed=phase=0;
+  dashboard();
+}
+function motorBody(action) {
+  return {action,throttle:+$('gas').value,pulse:+$('pulse').value,slow:slowRev,cruise};
+}
+async function stopMotor() {
+  resetMotor();
+  await submit('/api/engine',{action:0},'已熄火');
+}
+async function feedMotor() {
+  if (!driving || sending || (cruise && !motorDirty)) return;
+  if (!cruise && (document.hidden || $('page-mist').hidden || !online)) return stopMotor();
+  sending=true;
+  motorDirty=false;
+  const cmd=motorBody(2);
+  try {
+    await apiOnce('POST','/api/engine',cmd);
+    if (driving && !motorDirty && st.engine.run) {
+      Object.assign(st.engine,cmd);
+      $('motorHint').textContent=cmd.cruise ? '定速巡航中 · 关闭网页或断网后仍会喷雾，点立即熄火停止。' : '普通模式 · 离开控制页停机。';
+    }
+  } catch(e) {
+    resetMotor();
+    toast('更新未确认，设备可能仍在巡航，请核对运行状态',true);
+    refreshNow();
+  } finally {
+    sending=false;
+    if (driving && motorDirty) feedMotor();
+  }
+}
+function changeMotor() {
+  dashboard();
+  if (!driving) return;
+  motorDirty=true;
+  $('motorHint').textContent='正在同步设置…';
+  feedMotor();
+}
+$('motorMode').onclick=()=>{setPanel($('motorPanel').hidden);renderMotor();};
+$('slowRev').onclick=()=>{slowRev=!slowRev; marks(); renderMotor();};
+$('ignite').onclick=async()=>{
+  if (driving || st.engine.run) return stopMotor();
+  $('gas').value=0;
+  cruise=false;
+  $('ignite').disabled=true;
+  const ok=await submit('/api/engine',motorBody(1),'引擎已启动');
+  driving=!!ok && st.engine.run;
+  renderMotor();
+};
+$('holdRev').onclick=()=>{cruise=!cruise;if(!cruise)$('gas').value=0;changeMotor();};
+function releaseGas() {
+  motorEditing=false;
+  if (!cruise) $('gas').value=0;
+  changeMotor();
+}
+for (const control of [$('gas'), $('pulse')]) {
+  control.onpointerdown=e=>{motorEditing=true;control.setPointerCapture(e.pointerId);};
+  control.oninput=()=>{dashboard();if (driving && cruise) motorDirty=true;};
+  control.onchange=()=>{motorEditing=false;changeMotor();};
+  control.onpointercancel=control.onpointerup=control.onblur=()=>{motorEditing=false;};
+}
+$('gas').onpointerup=$('gas').onpointercancel=$('gas').onkeyup=$('gas').onblur=releaseGas;
+setInterval(feedMotor,250);
+function leaveMotor(){
+  motorEditing=false;
+  if (cruise) {
+    if (motorDirty) feedMotor();
+    return;
+  }
+  if(driving && (document.hidden || location.hash!=='#mist')) {
+    resetMotor();
+    fetch('/api/engine',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'wuhuaqi'},body:'{"action":0}',keepalive:true}).catch(()=>{});
+  }
+}
+window.addEventListener('hashchange',leaveMotor);
+document.addEventListener('visibilitychange',leaveMotor);
+window.addEventListener('pagehide',()=>{if(driving && !cruise) stopMotor();});
+marks();
+
+// 折叠详情时保留同排的状态、开关及停止操作。
+function bindSections() {
+  const sections = document.querySelectorAll(
+    '#page-home .section, #page-auto .section, #page-auto .card-head, ' +
+    '#page-light .card-head, #page-net .card-head, #page-ota .card-head');
+  sections.forEach((head, i) => {
+    const title = head.querySelector('h2');
+    if (!title || head.closest('.wifi-card, #otaCard') ||
+        head.parentElement.querySelector(':scope > details') || head.querySelector('#lBrightVal')) return;
+    let body = head.nextElementSibling;
+    if (!body) return;
+    if (head.classList.contains('card-head')) {
+      const content = el('div','fold-content');
+      while (head.nextElementSibling) content.append(head.nextElementSibling);
+      head.after(content);
+      body = content;
+      head.parentElement.classList.add('fold-card');
+    } else {
+      head.classList.add('fold-section');
+    }
+    const button = el('button','fold-toggle',title.textContent);
+    button.type = 'button';
+    if (!body.id) body.id = 'foldBody'+i;
+    button.setAttribute('aria-controls', body.id);
+    title.replaceChildren(button);
+    const expand = open => {
+      body.hidden = !open;
+      button.setAttribute('aria-expanded', String(open));
+    };
+    button.onclick = () => expand(body.hidden);
+    expand(!!head.querySelector('#wChip, #lChip'));
+  });
+}
+bindSections();
 
 // ---- 启动 ------------------------------------------------------------------
 

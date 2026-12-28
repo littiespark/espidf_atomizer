@@ -32,6 +32,11 @@ typedef struct {
 } channel_t;
 
 static channel_t s_ch[BOARD_CH_COUNT];
+static struct {
+    bool run, slow, cruise;
+    int rpm, throttle, pulse, slot;
+    int64_t phase, last, lease, until[4];
+} motor;
 static SemaphoreHandle_t s_lock;
 static uint32_t s_enabled = BOARD_DEFAULT_CH_MASK;
 static uint32_t s_off_count;
@@ -89,6 +94,11 @@ const char *control_stop_name(control_stop_t reason)
 // 先关 PWM, 再改状态. 关闭失败时 gate 保持为 true, tick() 每个节拍都会再关一次.
 static void stop_locked(int ch, control_stop_t reason)
 {
+    if (motor.run) {
+        motor.run = false;
+        for (int i = 0; i < 4; ++i) stop_locked(i, reason);
+        return;
+    }
     channel_t *c = &s_ch[ch];
     if (atomizer_set_on(ch, false) == ESP_OK) {
         c->gate = false;
@@ -123,6 +133,80 @@ static void start_locked(int ch, int64_t start_us)
     event_log_add(EV_ON, ch, c->member);
 }
 
+// 四冲程每半转点火一次。phase 的单位为 RPM·微秒，保留余数避免整毫秒舍入漂移。
+static void engine_tick(int64_t now)
+{
+    static const int order[] = {0, 2, 3, 1};
+    if ((!motor.cruise && now >= motor.lease) || !water_ok() || s_enabled != 15) {
+        stop_locked(0, !water_ok() ? CONTROL_STOP_WATER : CONTROL_STOP_USER);
+        return;
+    }
+    int64_t dt = now - motor.last;
+    motor.last = now;
+    if (dt > 3000) dt = 3000; // 调度延误时不补发一串脉冲
+    int target = motor.slow ? 60 + motor.throttle * 24 / 10 : 800 + motor.throttle * 72;
+    if (!motor.slow && motor.throttle == 0) {
+        int n = (int)((now / 20000) % 80);
+        target += (n < 40 ? n : 80 - n) - 20;
+    }
+    int step = motor.slow ? 1 : (target > motor.rpm ? 4 : 3);
+    int delta = target - motor.rpm;
+    motor.rpm += delta > step ? step : delta < -step ? -step : delta;
+    motor.phase += dt * motor.rpm;
+    if (!motor.slow && motor.rpm == 8000 && motor.throttle == 100 &&
+        (now / 1000) % 200 < 25) {
+        // 红线限转期间跳过新点火，不追补脉冲。
+        motor.phase %= 30000000;
+        return;
+    }
+    if (motor.phase >= 30000000) {
+        motor.phase -= 30000000;
+        motor.slot = (motor.slot + 1) % 4;
+        motor.until[order[motor.slot]] = now + motor.pulse * 1000;
+    }
+}
+
+esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool cruise)
+{
+    if (action < 0 || action > 2 || throttle < 0 || throttle > 100 ||
+        pulse_ms < 1 || pulse_ms > 12) return ESP_ERR_INVALID_ARG;
+    lock();
+    esp_err_t err = ESP_OK;
+    const int64_t now = esp_timer_get_time();
+    if (!action) {
+        if (motor.run) stop_locked(0, CONTROL_STOP_USER);
+        s_off_count++;
+    } else if (!water_ok() || s_enabled != 15 || (action == 2 && !motor.run)) {
+        err = ESP_ERR_INVALID_STATE;
+    } else {
+        if (action == 1) {
+            for (int i = 0; i < 4; ++i) {
+                if (s_ch[i].on || s_ch[i].member || s_ch[i].gate) err = ESP_ERR_INVALID_STATE;
+            }
+            if (err == ESP_OK) {
+                motor.run = true;
+                motor.phase = 0;
+                motor.slot = 0;
+                motor.last = now;
+                motor.rpm = slow ? 60 : 200;
+                for (int i = 0; i < 4; ++i) {
+                    start_locked(i, now);
+                    motor.until[i] = i ? 0 : now + pulse_ms * 1000;
+                }
+            }
+        }
+        if (err == ESP_OK) {
+            motor.throttle = throttle;
+            motor.pulse = pulse_ms;
+            motor.slow = slow;
+            motor.cruise = cruise;
+            motor.lease = now + 3000000;
+        }
+    }
+    unlock();
+    return err;
+}
+
 // 间歇调制: 一个周期内前 power% 的时间输出. 各路的窗口错开 周期/通道数.
 static bool burst_window(int ch, uint32_t power_pct, int64_t now_us)
 {
@@ -149,7 +233,7 @@ static void tick(void)
 
     lock();
     const int64_t now_us = esp_timer_get_time();
-    if (blocked()) {
+    if (blocked() || (motor.run && !water_ok())) {
         bool tripped = false;
         for (int i = 0; i < BOARD_CH_COUNT; i++) {
             if (s_ch[i].on || s_ch[i].member) {
@@ -162,6 +246,7 @@ static void tick(void)
             s_last_trip_ms = now_us / 1000;
         }
     }
+    if (motor.run) engine_tick(now_us);
     for (int i = 0; i < BOARD_CH_COUNT; i++) {
         channel_t *c = &s_ch[i];
         if ((c->on || c->member) && c->deadline_us && now_us >= c->deadline_us) {
@@ -169,13 +254,15 @@ static void tick(void)
             ESP_LOGI(TAG, "P%d 定时结束", i + 1);
         }
         const bool want = c->on && now_us >= c->start_us &&
-                          burst_window(i, c->params.power_pct, now_us);
+                          (motor.run ? now_us < motor.until[i] : burst_window(i, c->params.power_pct, now_us));
         if (want == c->gate) {
             continue;
         }
         const esp_err_t err = atomizer_set_on(i, want);
         if (err == ESP_OK) {
             c->gate = want;
+        } else if (motor.run) {
+            stop_locked(i, CONTROL_STOP_FAULT);
         } else if (!want) {
             // gate 保持为 true: 下一个节拍还会再关. 日志每秒最多一条.
             static int64_t last_log_us;
@@ -239,7 +326,7 @@ esp_err_t control_set_on(int ch, bool on)
     if (!on) {
         s_off_count++;
         stop_locked(ch, CONTROL_STOP_USER);
-    } else if (blocked()) {
+    } else if (motor.run || blocked()) {
         err = ESP_ERR_INVALID_STATE;
     } else if (!(s_enabled & 1u << ch)) {
         err = ESP_ERR_NOT_ALLOWED;
@@ -254,7 +341,7 @@ esp_err_t control_set_on(int ch, bool on)
 static esp_err_t all_on_locked(void)
 {
     esp_err_t err = ESP_OK;
-    if (blocked()) {
+    if (motor.run || blocked()) {
         err = ESP_ERR_INVALID_STATE;
     } else if (s_enabled == 0) {
         err = ESP_ERR_NOT_ALLOWED;
@@ -413,7 +500,7 @@ esp_err_t control_auto_begin(void)
 {
     esp_err_t err = ESP_OK;
     lock();
-    if (blocked()) {
+    if (motor.run || blocked()) {
         err = ESP_ERR_INVALID_STATE;
     } else if (s_enabled == 0) {
         err = ESP_ERR_NOT_ALLOWED;
@@ -486,6 +573,13 @@ void control_set_guard(bool enable)
 void control_get_status(control_status_t *out)
 {
     lock();
+    out->engine = motor.run;
+    out->rpm = motor.run ? motor.rpm : 0;
+    out->slot = motor.slot;
+    out->pulse_ms = motor.pulse ? motor.pulse : 8;
+    out->throttle = motor.throttle;
+    out->slow = motor.slow;
+    out->cruise = motor.run && motor.cruise;
     const int64_t now_us = esp_timer_get_time();
     for (int i = 0; i < BOARD_CH_COUNT; i++) {
         const channel_t *c = &s_ch[i];

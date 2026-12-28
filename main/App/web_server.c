@@ -183,27 +183,6 @@ static void ip_to_text(uint32_t ip, char *buf, size_t size)
     snprintf(buf, size, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
 }
 
-// 请求是不是从本机热点进来的: 连的是热点地址, 对端也在热点网段里.
-// 能连上热点说明已经知道热点密码, 不再要求管理口令. 两项都查是因为局域网里的设备
-// 可以把热点地址的路由指到本机的路由器侧地址, 单看本机地址会被绕过.
-static bool from_hotspot(httpd_req_t *req)
-{
-    wifi_mgr_status_t w;
-    wifi_mgr_get_status(&w);
-    if (!w.ap_on) {
-        return false;
-    }
-    uint32_t local = 0, peer = 0;
-    socket_ips(req, &local, &peer);
-    char text[16];
-    ip_to_text(local, text, sizeof(text));
-    if (local == 0 || strcmp(text, w.ap_ip) != 0) {
-        return false;
-    }
-    // 热点网段固定是 /24: 前三个字节相同.
-    return memcmp(&local, &peer, 3) == 0;
-}
-
 // 所有 /api/ 请求都过这里. 返回 false 时已经应答.
 // POST 额外要求:
 //  - 有 Origin 时必须和 Host 一致 (拦别的网站发来的请求);
@@ -246,20 +225,22 @@ static bool guard(httpd_req_t *req, bool is_post, const char *type)
         send_error(req, ST_415, "bad_type", "请求体的 Content-Type 不对");
         return false;
     }
-    // 修改类请求: 经路由器进来的必须带管理口令.
-    if (!from_hotspot(req)) {
-        char key[AUTH_KEY_LEN + 2];     // 多一个字节: 超长的口令能被认出来而不是被截断后误判
-        const esp_err_t key_err = httpd_req_get_hdr_value_str(req, "X-Admin-Key", key, sizeof(key));
-        if (key_err == ESP_ERR_NOT_FOUND) {
-            send_error(req, ST_401, "auth_required", "需要管理口令. 口令用串口命令 admin 查看");
-            return false;
-        }
-        const bool pass = key_err == ESP_OK && auth_check(key);
-        memset(key, 0, sizeof(key));
-        if (!pass) {
-            send_error(req, ST_401, "bad_key", "管理口令不对");
-            return false;
-        }
+    return true;
+}
+
+static bool check_ota_key(httpd_req_t *req)
+{
+    char key[AUTH_KEY_LEN + 2];     // 多一个字节: 超长的口令能被认出来而不是被截断后误判
+    const esp_err_t key_err = httpd_req_get_hdr_value_str(req, "X-Admin-Key", key, sizeof(key));
+    if (key_err == ESP_ERR_NOT_FOUND) {
+        send_error(req, ST_401, "auth_required", "需要管理口令. 口令用串口命令 admin 查看");
+        return false;
+    }
+    const bool pass = key_err == ESP_OK && auth_check(key);
+    memset(key, 0, sizeof(key));
+    if (!pass) {
+        send_error(req, ST_401, "bad_key", "管理口令不对");
+        return false;
     }
     return true;
 }
@@ -468,6 +449,10 @@ static cJSON *wifi_json(void)
     cJSON_AddBoolToObject(o, "sta_configured", w.sta_configured);
     cJSON_AddBoolToObject(o, "sta_connected", w.sta_connected);
     cJSON_AddStringToObject(o, "sta_ssid", w.sta_ssid);
+    cJSON *saved = cJSON_AddArrayToObject(o, "saved_ssids");
+    for (int i = 0; saved && i < WIFI_MGR_MAX_PROFILES && w.saved_ssids[i][0]; ++i) {
+        cJSON_AddItemToArray(saved, cJSON_CreateString(w.saved_ssids[i]));
+    }
     cJSON_AddStringToObject(o, "sta_ip", w.sta_ip);
     if (w.sta_connected) {
         cJSON_AddNumberToObject(o, "rssi", w.rssi);
@@ -669,8 +654,17 @@ static esp_err_t get_status(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "event_seq", event_log_seq());
     cJSON_AddItemToObject(root, "sys", memory_json());
     cJSON_AddStringToObject(root, "save", settings_state_name(settings_state()));
-    // 这个连接做修改时要不要管理口令 (从热点进来的不用).
-    cJSON_AddBoolToObject(root, "auth_required", !from_hotspot(req));
+    cJSON *engine = cJSON_AddObjectToObject(root, "engine");
+    if (engine) {
+        cJSON_AddBoolToObject(engine, "run", st.engine);
+        cJSON_AddNumberToObject(engine, "rpm", st.rpm);
+        cJSON_AddNumberToObject(engine, "slot", st.slot);
+        cJSON_AddNumberToObject(engine, "pulse", st.pulse_ms);
+        cJSON_AddNumberToObject(engine, "throttle", st.throttle);
+        cJSON_AddBoolToObject(engine, "slow", st.slow);
+        cJSON_AddBoolToObject(engine, "cruise", st.cruise);
+    }
+    cJSON_AddBoolToObject(root, "auth_required", false);
     return send_json(req, ST_200, root);
 }
 
@@ -906,6 +900,25 @@ static esp_err_t post_channel(httpd_req_t *req)
 }
 
 // {"on":true} 或 {"on":false}
+static esp_err_t post_engine(httpd_req_t *req)
+{
+    if (!api_guard(req, true)) return ESP_OK;
+    char buf[BODY_MAX + 1];
+    cJSON *body = read_json(req, buf);
+    if (!body) return ESP_OK;
+    long action = 0, throttle = 0, pulse = 8;
+    bool slow = false, cruise = false;
+    bool valid = get_int(body, "action", 0, 2, &action) == FIELD_OK &&
+        (!action || (get_int(body, "throttle", 0, 100, &throttle) == FIELD_OK &&
+         get_int(body, "pulse", 1, 12, &pulse) == FIELD_OK &&
+         get_bool(body, "slow", &slow) == FIELD_OK && get_bool(body, "cruise", &cruise) == FIELD_OK));
+    cJSON_Delete(body);
+    if (!valid) return send_error(req, ST_400, "bad_engine", "引擎参数无效");
+    if (control_engine(action, throttle, pulse, slow, cruise) != ESP_OK)
+        return send_error(req, "409 Conflict", "engine_busy", "请确认有水、四路已接并停止其他模式");
+    return send_ok(req, ST_200);
+}
+
 static esp_err_t post_channels_all(httpd_req_t *req)
 {
     if (!api_guard(req, true)) {
@@ -1260,10 +1273,10 @@ static esp_err_t send_wifi_error(httpd_req_t *req, esp_err_t err)
     return send_error(req, ST_503, "busy", "WiFi 正忙, 请稍后再试");
 }
 
-// {}  只用来检验管理口令: 能走到这里说明口令正确 (或者是从热点进来的).
+// 升级前验证口令。
 static esp_err_t post_auth_check(httpd_req_t *req)
 {
-    if (!api_guard(req, true)) {
+    if (!api_guard(req, true) || !check_ota_key(req)) {
         return ESP_OK;
     }
     char buf[BODY_MAX + 1];
@@ -1304,6 +1317,7 @@ static esp_err_t post_wifi_connect(httpd_req_t *req)
     }
     char ssid[WIFI_MGR_SSID_MAX + 1] = "";
     char pass[WIFI_MGR_PASS_MAX + 1] = "";
+    const bool saved = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(body, "saved"));
     const field_t f_ssid = get_string(body, "ssid", WIFI_MGR_SSID_MAX, ssid);
     const field_t f_pass = get_string(body, "password", WIFI_MGR_PASS_MAX, pass);
     // 密码用完就清掉: 请求体, 解析结果, 本地副本.
@@ -1316,7 +1330,7 @@ static esp_err_t post_wifi_connect(httpd_req_t *req)
 
     esp_err_t err = ESP_ERR_INVALID_ARG;
     if (f_ssid == FIELD_OK && f_pass != FIELD_BAD) {
-        err = wifi_mgr_connect(ssid, pass);
+        err = wifi_mgr_connect(ssid, pass, saved);
     }
     memset(pass, 0, sizeof(pass));
     if (err == ESP_ERR_INVALID_ARG) {
@@ -1411,7 +1425,7 @@ static esp_err_t post_ota(httpd_req_t *req)
 {
     static char buf[OTA_CHUNK];             // HTTP 服务只有一个任务, 不会重入
 
-    if (!guard(req, true, "application/octet-stream")) {
+    if (!guard(req, true, "application/octet-stream") || !check_ota_key(req)) {
         return ESP_FAIL;
     }
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
@@ -1599,6 +1613,7 @@ esp_err_t web_server_start(void)
         { .uri = "/api/wifi/status", .method = HTTP_GET, .handler = get_wifi_status },
         { .uri = "/api/wifi/scan/results", .method = HTTP_GET, .handler = get_scan_results },
         { .uri = "/api/channel", .method = HTTP_POST, .handler = post_channel },
+        { .uri = "/api/engine", .method = HTTP_POST, .handler = post_engine },
         { .uri = "/api/channels/all", .method = HTTP_POST, .handler = post_channels_all },
         { .uri = "/api/water/protection", .method = HTTP_POST, .handler = post_water_protection },
         { .uri = "/api/led", .method = HTTP_POST, .handler = post_led },

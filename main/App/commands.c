@@ -264,12 +264,8 @@ static int cmd_wifi(int argc, char **argv)
     } else {
         printf("没有保存的路由器\n");
     }
-    // 热点密码只在这里显示: 要拿到它必须接上本机串口.
-    char pass[WIFI_MGR_AP_PASS_LEN + 1];
-    wifi_mgr_get_ap_password(pass, sizeof(pass));
-    printf("热点 %s (%s), 密码 %s, http://wuhuaqi.com 或 http://%s\n", st.ap_ssid,
-           st.ap_on ? "已开启" : "已关闭", pass, st.ap_ip);
-    memset(pass, 0, sizeof(pass));
+    printf("热点 %s (%s), 无需密码, http://wuhuaqi.com 或 http://%s\n", st.ap_ssid,
+           st.ap_on ? "已开启" : "已关闭", st.ap_ip);
     return 0;
 }
 
@@ -290,7 +286,7 @@ static int cmd_admin(int argc, char **argv)
         printf("网页服务没有启动, 没有管理口令\n");
         return 1;
     }
-    printf("网页管理口令: %s\n经路由器访问网页时, 第一次修改设置要输入它. 从本机热点访问不需要.\n", key);
+    printf("固件升级口令: %s\n", key);
     memset(key, 0, sizeof(key));
     return 0;
 }
@@ -358,8 +354,8 @@ esp_err_t commands_start(void)
         { .command = "led", .help = "灯光: led <名字> | led color <RRGGBB> | led bright <0-255>", .func = cmd_led },
         { .command = "sensor", .help = "温湿度读数", .func = cmd_sensor },
         { .command = "auto", .help = "自动运行: auto | auto <humidity|cycle|off>", .func = cmd_auto },
-        { .command = "wifi", .help = "网络状态和热点密码: wifi | wifi clear", .func = cmd_wifi },
-        { .command = "admin", .help = "网页管理口令: admin | admin new (换新口令)", .func = cmd_admin },
+        { .command = "wifi", .help = "网络状态和热点名称: wifi | wifi clear", .func = cmd_wifi },
+        { .command = "admin", .help = "固件升级口令: admin | admin new (换新口令)", .func = cmd_admin },
     };
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
         ESP_RETURN_ON_ERROR(esp_console_cmd_register(&cmds[i]), TAG, "register");

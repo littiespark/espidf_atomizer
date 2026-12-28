@@ -41,6 +41,9 @@ typedef struct {
 
 typedef struct {
     control_channel_t ch[BOARD_CH_COUNT];
+    bool engine;
+    int rpm, pulse_ms, slot, throttle;
+    bool slow, cruise;
     bool water_ok;              // 探头读数: 有水
     bool guard;                 // 缺水保护已启用
     bool blocked;               // 保护启用且缺水: 禁止开启
@@ -102,3 +105,6 @@ void control_get_params(control_params_t out[BOARD_CH_COUNT]);
 uint32_t control_params_generation(void);
 
 const char *control_stop_name(control_stop_t reason);
+
+// 所有控制命令均在控制锁下处理，更新命令不能重新启动已停机的引擎。
+esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool cruise);

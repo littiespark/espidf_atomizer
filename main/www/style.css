@@ -411,3 +411,65 @@ input[type="color"] { width: 100%; height: 48px; padding: 3px 6px; border: 1px s
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+
+/* WiFi 列表沿用全站主题 */
+.wifi-current { margin-top:12px; color:var(--accent); font-weight:700; overflow-wrap:anywhere; }
+.wifi-card .scan-list { max-height: 360px; gap:0; margin:8px 0 12px; }
+.wifi-card .scan-item { min-height:60px; border:0; border-bottom:1px solid var(--line); border-radius:0; background:transparent; text-align:left; padding:8px 4px; }
+.wifi-card .scan-item:active { background:var(--off-bg); }
+.wifi-sub { display:block; color:var(--muted); font-size:12px; margin-top:3px; }
+#page-net summary { cursor:pointer; color:var(--accent); padding:12px 0; font-weight:700; }
+#wifiTitle { overflow-wrap:anywhere; }
+.modal-box { max-height:85dvh; overflow-y:auto; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+@media (pointer:coarse) {
+  .btn, .pill-btn { min-height:44px; }
+  .input { font-size:16px; }
+}
+
+.motorDash{margin:14px 0;background:linear-gradient(155deg,#1e2c45,#101725);border-radius:14px;padding:16px;color:#d8e5fa;text-align:center}
+.motorDash svg{display:block;max-width:360px;width:100%;margin:auto;fill:currentColor;text-anchor:middle;font-variant-numeric:tabular-nums}
+#revValue{fill:white;letter-spacing:-1px}
+#pistons,.motorBtns{display:flex;gap:8px;justify-content:center;margin:12px auto;max-width:440px}
+#pistons>div{flex:1;font-size:13px;font-weight:700;color:#aabbd3}
+#pistons i{display:block;position:relative;height:62px;margin-bottom:6px;background:#0b1322;border:1px solid #394960;border-radius:8px;overflow:hidden}
+#pistons b{display:block;position:absolute;left:8%;width:84%;top:5px;height:19px;border-radius:4px;background:linear-gradient(#dbe7f6,#768da9);border-top:4px double #384960}
+#pistons b:after{content:"";display:block;margin:14px auto;width:18%;height:50px;background:#55687f}
+#pistons .firing{color:#ffce74}
+#pistons .firing i{background:linear-gradient(#ff9d42,#4e3024 45%,#0b1322);border-color:#ffbc62}
+#fireText{font-size:12px;color:#c0cee2}
+.motorBtns{max-width:none;flex-wrap:wrap}
+.motorBtns .btn{flex:1;padding:8px;min-width:76px;font-size:14px}
+.motorBtns [aria-pressed=true]{color:white;background:var(--accent)}
+#engineCard input{width:100%;accent-color:var(--accent);height:36px;margin:4px 0 10px;touch-action:none}
+#engineCard label{font-weight:700}
+
+/* 雾化页：开关与展开按钮分开，收起时仍可停机。 */
+#mistChannels {display:grid;gap:8px;margin-bottom:14px;align-items:start}
+.mist-row,.mist-tool {padding:0 14px;position:relative;min-width:0}
+.mist-tool {margin-bottom:8px}
+.mist-fold>summary,.mist-tool>summary {display:flex;align-items:center;gap:10px;min-height:54px;font-size:16px;font-weight:700;cursor:pointer;list-style:none}
+.mist-fold>summary::-webkit-details-marker,.mist-tool>summary::-webkit-details-marker {display:none}
+.mist-fold>summary::before,.mist-tool>summary::before {content:"";width:7px;height:7px;border:solid var(--muted);border-width:0 2px 2px 0;transform:rotate(-45deg);flex:none;margin:0 4px 0 1px}
+.mist-fold[open]>summary::before,.mist-tool[open]>summary::before {transform:rotate(45deg);border-color:var(--accent)}
+.mist-fold[open]>summary,.mist-tool[open]>summary {color:var(--accent)}
+.mist-fold>summary {margin-right:62px}
+.mist-fold strong {white-space:nowrap}
+.mist-row>.switch {position:absolute;top:14px;right:14px;margin:0}
+.mist-status,.mist-tool .state {margin-left:auto}
+.mist-status {font-size:12px;color:var(--muted);text-align:right}
+.mist-status[data-kind=ok] {color:var(--accent)}
+.mist-status[data-kind=danger] {color:var(--danger)}
+.mist-body,.mist-tool[open] {padding-bottom:14px}
+.mist-body .ch-gpio {margin-top:0}
+#presets {margin-bottom:0;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}
+
+.fold-section {background:var(--card);border:1px solid var(--line);border-radius:14px;padding:4px 14px}
+.fold-card {padding-block:5px;align-self:start}
+.fold-card>.card-head {margin-bottom:0}
+.fold-card>.fold-content {padding:8px 0 10px}
+.fold-section h2,.fold-card>.card-head h2 {flex:1;min-width:0}
+.fold-toggle {display:flex;align-items:center;gap:14px;width:100%;min-height:44px;text-align:left;cursor:pointer;color:var(--text);font:inherit;font-size:16px;background:none;border:none;padding:0}
+.fold-toggle::before {content:"";width:7px;height:7px;border:solid var(--muted);border-width:0 2px 2px 0;transform:rotate(-45deg);flex:none;margin-left:1px}
+.fold-toggle[aria-expanded=true]::before {transform:rotate(45deg);border-color:var(--accent)}
+.fold-toggle[aria-expanded=true] {color:var(--accent)}
