@@ -72,7 +72,7 @@ function autoTick() {
     if (s.freq_hz + sweepStep > s.to_hz) sweepEnd(false);
     else { s.freq_hz += sweepStep; sweepNext = Date.now() + sweepDwell; }
   }
-  sensor.rh += ch.some((c) => c.on) ? 0.05 : (sensor.rh > 45 ? -0.03 : 0);
+  if(!engine.gear) sensor.rh += ch.some((c) => c.on) ? 0.05 : (sensor.rh > 45 ? -0.03 : 0);
   if (auto.mode === 'off') return;
   if (!ch.some((c) => c.auto)) return finish(blocked() ? 'water' : 'channels');
   let want = false;
@@ -100,17 +100,24 @@ const uptime = () => Math.floor((Date.now() - boot) / 1000);
 const blocked = () => water.guard && !water.ok;
 const actualFreq = (f) => Math.round(80e6 / Math.round(80e6 / f));
 
-const engine = {run:false,rpm:0,pulse:8,slow:false,cruise:false,throttle:0,slot:0};
+const engine = {demo:true,gear:false,waiting:false,low:50,high:60,min_rpm:800,max_rpm:8000,run:false,rpm:0,pulse:8,slow:false,cruise:false,throttle:0,slot:0};
 let lease=0, cycle=0, lastTick=Date.now();
 function endMotor(){
-  engine.run=false; engine.cruise=false; engine.rpm=0;
+  engine.gear=false; engine.waiting=false; engine.run=false; engine.cruise=false; engine.rpm=0;
   ch.forEach(c=>turnOff(c,'user'));
 }
 function tick() {
   if (engine.run) {
-    if (!water.ok || (!engine.cruise && Date.now()>lease) || auto.channels!==15 || ch.some(c=>!c.on)) endMotor();
+    if (!water.ok || (!engine.gear && !engine.cruise && Date.now()>lease) || (engine.gear && !sensor.ok) || auto.channels!==15 || ch.some(c=>!c.on)) endMotor();
     else {
-      const target=engine.slow?60+Math.round(engine.throttle*2.4):800+engine.throttle*72;
+      if (engine.gear) {
+        engine.waiting=sensor.rh>=engine.high || (engine.waiting && sensor.rh>engine.low);
+        const demand=Math.min(1,Math.max(0,(engine.high-sensor.rh)/(2*(engine.high-engine.low))));
+        engine.throttle=Math.round(100*demand);
+        engine.target=Math.round(engine.min_rpm+(engine.max_rpm-engine.min_rpm)*demand);
+        if (engine.waiting) engine.rpm=0;
+      }
+      const target=engine.gear?(engine.waiting?0:engine.target):engine.slow?60+Math.round(engine.throttle*2.4):800+engine.throttle*72;
       engine.rpm+=Math.max(-300,Math.min(400,target-engine.rpm));
       const now=Date.now();
       cycle=(cycle+engine.rpm*Math.min(100,now-lastTick)/30000)%4;
@@ -135,8 +142,8 @@ function turnOn(c) {
 }
 
 function channelJson(c, i) {
-  return { ch: i, name: 'P' + (i + 1), gpio: GPIOS[i], on: c.on, enabled: !!enabled(i), automatic: !!c.auto, output: c.on && c.power > 0,
-    state: !c.on ? (!enabled(i) ? 'disabled' : blocked() ? 'blocked' : c.auto ? 'resting' : 'off') : (c.power === 0 ? 'zero_power' : 'running'),
+  return { ch: i, name: 'P' + (i + 1), gpio: GPIOS[i], on: c.on, enabled: !!enabled(i), automatic: !!c.auto, output: c.on && !engine.waiting && (engine.run || c.power > 0),
+    state: engine.waiting?'resting':engine.run?'running':!c.on ? (!enabled(i) ? 'disabled' : blocked() ? 'blocked' : c.auto ? 'resting' : 'off') : (c.power === 0 ? 'zero_power' : 'running'),
     freq_hz: c.freq, freq_actual_hz: actualFreq(c.freq), duty_pct: c.duty, power_pct: c.power,
     timer_min: c.timer, remaining_s: c.on && c.deadline ? Math.ceil((c.deadline - Date.now()) / 1000) : 0,
     stop_reason: c.reason };
@@ -193,12 +200,18 @@ const post = {
   '/api/engine'(b,res) {
     if (!isInt(b.action,0,2) || (b.action && (!isInt(b.pulse,1,12) || !isInt(b.throttle,0,100) ||
         typeof b.slow!=='boolean' || typeof b.cruise!=='boolean'))) return fail(res,400,'bad_engine','引擎参数无效');
+    if (b.gear && (b.action!==1 || !sensor.ok || b.slow || b.cruise ||
+        !isInt(b.low,30,79) || !isInt(b.high,b.low+1,80) ||
+        !isInt(b.min_rpm,800,7999) || !isInt(b.max_rpm,b.min_rpm+1,8000)))
+      return fail(res,400,'bad_gear','检查传感器和参数范围');
+    if (b.action===2 && engine.gear) return fail(res,409,'busy','请先退出自动挡');
     if (b.action===0) { if(engine.run) endMotor(); }
     else {
       if(!water.ok || auto.channels!==15 || (b.action===1 ? auto.mode!=="off" || auto.sweep.active || ch.some(c=>c.on || c.auto) : !engine.run))
         return fail(res,409,'busy','请确认有水、四路已接且未被占用');
       if(b.action===1){ ch.forEach(turnOn); engine.rpm=b.slow?60:200; cycle=0; lastTick=Date.now(); }
       Object.assign(engine,{run:true,slow:b.slow,throttle:b.throttle,cruise:b.cruise,pulse:b.pulse});
+      if(b.gear) Object.assign(engine,{gear:true,low:b.low,high:b.high,min_rpm:b.min_rpm,max_rpm:b.max_rpm});
       lease=Date.now()+3000;
     }
     send(res,200,{ok:true});

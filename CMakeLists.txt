@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
 set(IDF_TARGET esp32s3 CACHE STRING "Target MCU")
-set(PROJECT_VER "V0.5.0_20261227")
+set(PROJECT_VER "V0.6.0_20261227")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(espidf_atomizer)

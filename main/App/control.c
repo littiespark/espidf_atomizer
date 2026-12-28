@@ -1,4 +1,6 @@
 #include "control.h"
+#include "sensor.h"
+#include "nvs.h"
 
 #include "atomizer.h"
 #include "esp_check.h"
@@ -33,10 +35,75 @@ typedef struct {
 
 static channel_t s_ch[BOARD_CH_COUNT];
 static struct {
-    bool run, slow, cruise;
+    bool run, slow, cruise, gear, waiting, sensor_fault;
+    int target;
+    int64_t check_us;
     int rpm, throttle, pulse, slot;
     int64_t phase, last, lease, until[4];
 } motor;
+typedef struct { int low, high, min_rpm, max_rpm; } gear_config_t;
+static gear_config_t gear_cfg = {50, 60, 800, 8000};
+
+static bool gear_valid(gear_config_t c)
+{
+    return c.low >= 30 && c.high <= 80 && c.low < c.high &&
+           c.min_rpm >= 800 && c.max_rpm <= 8000 && c.min_rpm < c.max_rpm;
+}
+
+static void gear_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("engine", NVS_READONLY, &h) != ESP_OK) return;
+    gear_config_t c;
+    size_t len = sizeof(c);
+    if (nvs_get_blob(h, "range", &c, &len) == ESP_OK && len == sizeof(c) && gear_valid(c)) gear_cfg = c;
+    nvs_close(h);
+}
+
+static void gear_save(gear_config_t c)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("engine", NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, "range", &c, sizeof(c));
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) ESP_LOGE(TAG, "自动挡范围保存失败 %s", esp_err_to_name(err));
+}
+
+static int read_rh(void)
+{
+    sensor_reading_t r;
+    sensor_get(&r);
+    if (!r.valid || !r.fresh_us || esp_timer_get_time() - r.fresh_us > 3500000 ||
+        !(r.rh_pct >= 0 && r.rh_pct <= 100)) return -1;
+    return (int)(r.rh_pct * 100 + 0.5f);
+}
+
+static void gear_target(int rh, int64_t now)
+{
+    const int top = gear_cfg.high * 100, bottom = gear_cfg.low * 100;
+    motor.check_us = now + 100000;
+    if (rh >= top || (motor.waiting && rh > bottom)) {
+        motor.waiting = true;
+        motor.rpm = motor.throttle = 0;
+        for (int i = 0; i < 4; ++i) motor.until[i] = 0;
+        return;
+    }
+    if (motor.waiting) {
+        motor.waiting = false;
+        motor.phase = motor.slot = 0;
+        motor.last = now;
+        motor.until[0] = now + motor.pulse * 1000;
+    }
+    int span = 2 * (top - bottom);
+    int demand = top - rh;
+    if (demand > span) demand = span;
+    motor.throttle = (100 * demand + span/2) / span;
+    motor.target = gear_cfg.min_rpm + (gear_cfg.max_rpm - gear_cfg.min_rpm) * demand / span;
+}
+
 static SemaphoreHandle_t s_lock;
 static uint32_t s_enabled = BOARD_DEFAULT_CH_MASK;
 static uint32_t s_off_count;
@@ -137,15 +204,28 @@ static void start_locked(int ch, int64_t start_us)
 static void engine_tick(int64_t now)
 {
     static const int order[] = {0, 2, 3, 1};
-    if ((!motor.cruise && now >= motor.lease) || !water_ok() || s_enabled != 15) {
+    if ((!motor.gear && !motor.cruise && now >= motor.lease) || !water_ok() || s_enabled != 15) {
         stop_locked(0, !water_ok() ? CONTROL_STOP_WATER : CONTROL_STOP_USER);
         return;
+    }
+    if (motor.gear) {
+        if (now >= motor.check_us) {
+            int rh = read_rh();
+            if (rh < 0) {
+                motor.sensor_fault = true;
+                stop_locked(0, CONTROL_STOP_FAULT);
+                return;
+            }
+            gear_target(rh, now);
+        }
+        if (motor.waiting) return;
     }
     int64_t dt = now - motor.last;
     motor.last = now;
     if (dt > 3000) dt = 3000; // 调度延误时不补发一串脉冲
     int target = motor.slow ? 60 + motor.throttle * 24 / 10 : 800 + motor.throttle * 72;
-    if (!motor.slow && motor.throttle == 0) {
+    if (motor.gear) target = motor.target;
+    if (!motor.gear && !motor.slow && motor.throttle == 0) {
         int n = (int)((now / 20000) % 80);
         target += (n < 40 ? n : 80 - n) - 20;
     }
@@ -166,8 +246,11 @@ static void engine_tick(int64_t now)
     }
 }
 
-esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool cruise)
+esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool cruise,
+                         bool gear, int low, int high, int min_rpm, int max_rpm)
 {
+    gear_config_t requested = {low, high, min_rpm, max_rpm};
+    if (gear && (action != 1 || slow || cruise || !gear_valid(requested))) return ESP_ERR_INVALID_ARG;
     if (action < 0 || action > 2 || throttle < 0 || throttle > 100 ||
         pulse_ms < 1 || pulse_ms > 12) return ESP_ERR_INVALID_ARG;
     lock();
@@ -176,14 +259,18 @@ esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool
     if (!action) {
         if (motor.run) stop_locked(0, CONTROL_STOP_USER);
         s_off_count++;
-    } else if (!water_ok() || s_enabled != 15 || (action == 2 && !motor.run)) {
+    } else if (!water_ok() || s_enabled != 15 || (action == 2 && (!motor.run || motor.gear))) {
         err = ESP_ERR_INVALID_STATE;
     } else {
+        int rh = gear ? read_rh() : 0;
+        if (rh < 0) err = ESP_ERR_INVALID_STATE;
         if (action == 1) {
             for (int i = 0; i < 4; ++i) {
                 if (s_ch[i].on || s_ch[i].member || s_ch[i].gate) err = ESP_ERR_INVALID_STATE;
             }
             if (err == ESP_OK) {
+                motor.gear = gear;
+                motor.waiting = motor.sensor_fault = false;
                 motor.run = true;
                 motor.phase = 0;
                 motor.slot = 0;
@@ -201,9 +288,14 @@ esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool
             motor.slow = slow;
             motor.cruise = cruise;
             motor.lease = now + 3000000;
+            if (gear) {
+                gear_cfg = requested;
+                gear_target(rh, now);
+            }
         }
     }
     unlock();
+    if (gear && err == ESP_OK) gear_save(requested); // Flash 写入不占控制锁
     return err;
 }
 
@@ -293,6 +385,7 @@ static void control_task(void *arg)
 
 esp_err_t control_init(const control_params_t params[BOARD_CH_COUNT])
 {
+    gear_load();
     s_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "mutex");
     for (int i = 0; i < BOARD_CH_COUNT; i++) {
@@ -574,6 +667,13 @@ void control_get_status(control_status_t *out)
 {
     lock();
     out->engine = motor.run;
+    out->automatic_gear = motor.run && motor.gear;
+    out->waiting = out->automatic_gear && motor.waiting;
+    out->sensor_fault = motor.sensor_fault;
+    out->low = gear_cfg.low;
+    out->high = gear_cfg.high;
+    out->min_rpm = gear_cfg.min_rpm;
+    out->max_rpm = gear_cfg.max_rpm;
     out->rpm = motor.run ? motor.rpm : 0;
     out->slot = motor.slot;
     out->pulse_ms = motor.pulse ? motor.pulse : 8;

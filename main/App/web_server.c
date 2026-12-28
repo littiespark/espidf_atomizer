@@ -359,7 +359,7 @@ static cJSON *channel_json(const control_status_t *st, int ch)
     cJSON_AddBoolToObject(o, "enabled", c->enabled);
     cJSON_AddBoolToObject(o, "automatic", c->automatic);
     cJSON_AddBoolToObject(o, "output", c->output);
-    cJSON_AddStringToObject(o, "state", channel_state(c, st->blocked));
+    cJSON_AddStringToObject(o, "state", st->waiting ? "resting" : st->engine ? "running" : channel_state(c, st->blocked));
     cJSON_AddNumberToObject(o, "freq_hz", c->params.freq_hz);
     cJSON_AddNumberToObject(o, "freq_actual_hz", c->freq_actual_hz);
     cJSON_AddNumberToObject(o, "duty_pct", c->params.duty_pct);
@@ -657,6 +657,13 @@ static esp_err_t get_status(httpd_req_t *req)
     cJSON *engine = cJSON_AddObjectToObject(root, "engine");
     if (engine) {
         cJSON_AddBoolToObject(engine, "run", st.engine);
+        cJSON_AddBoolToObject(engine, "gear", st.automatic_gear);
+        cJSON_AddBoolToObject(engine, "waiting", st.waiting);
+        cJSON_AddBoolToObject(engine, "sensor_fault", st.sensor_fault);
+        cJSON_AddNumberToObject(engine, "low", st.low);
+        cJSON_AddNumberToObject(engine, "high", st.high);
+        cJSON_AddNumberToObject(engine, "min_rpm", st.min_rpm);
+        cJSON_AddNumberToObject(engine, "max_rpm", st.max_rpm);
         cJSON_AddNumberToObject(engine, "rpm", st.rpm);
         cJSON_AddNumberToObject(engine, "slot", st.slot);
         cJSON_AddNumberToObject(engine, "pulse", st.pulse_ms);
@@ -907,14 +914,23 @@ static esp_err_t post_engine(httpd_req_t *req)
     cJSON *body = read_json(req, buf);
     if (!body) return ESP_OK;
     long action = 0, throttle = 0, pulse = 8;
+    long low = 50, high = 60, min_rpm = 800, max_rpm = 8000;
+    bool gear = false;
     bool slow = false, cruise = false;
     bool valid = get_int(body, "action", 0, 2, &action) == FIELD_OK &&
         (!action || (get_int(body, "throttle", 0, 100, &throttle) == FIELD_OK &&
          get_int(body, "pulse", 1, 12, &pulse) == FIELD_OK &&
          get_bool(body, "slow", &slow) == FIELD_OK && get_bool(body, "cruise", &cruise) == FIELD_OK));
+    if (valid && action) {
+        valid = get_bool(body, "gear", &gear) != FIELD_BAD &&
+            (!gear || (get_int(body,"low",30,79,&low)==FIELD_OK &&
+              get_int(body,"high",31,80,&high)==FIELD_OK && low < high &&
+              get_int(body,"min_rpm",800,7999,&min_rpm)==FIELD_OK &&
+              get_int(body,"max_rpm",801,8000,&max_rpm)==FIELD_OK && min_rpm < max_rpm));
+    }
     cJSON_Delete(body);
     if (!valid) return send_error(req, ST_400, "bad_engine", "引擎参数无效");
-    if (control_engine(action, throttle, pulse, slow, cruise) != ESP_OK)
+    if (control_engine(action, throttle, pulse, slow, cruise, gear, low, high, min_rpm, max_rpm) != ESP_OK)
         return send_error(req, "409 Conflict", "engine_busy", "请确认有水、四路已接并停止其他模式");
     return send_ok(req, ST_200);
 }

@@ -41,7 +41,8 @@ typedef struct {
 
 typedef struct {
     control_channel_t ch[BOARD_CH_COUNT];
-    bool engine;
+    bool engine, automatic_gear, waiting, sensor_fault;
+    int low, high, min_rpm, max_rpm;
     int rpm, pulse_ms, slot, throttle;
     bool slow, cruise;
     bool water_ok;              // 探头读数: 有水
@@ -107,4 +108,4 @@ uint32_t control_params_generation(void);
 const char *control_stop_name(control_stop_t reason);
 
 // 所有控制命令均在控制锁下处理，更新命令不能重新启动已停机的引擎。
-esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool cruise);
+esp_err_t control_engine(int action, int throttle, int pulse_ms, bool slow, bool cruise, bool gear, int low, int high, int min_rpm, int max_rpm);

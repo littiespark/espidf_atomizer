@@ -473,3 +473,15 @@ input[type="color"] { width: 100%; height: 48px; padding: 3px 6px; border: 1px s
 .fold-toggle::before {content:"";width:7px;height:7px;border:solid var(--muted);border-width:0 2px 2px 0;transform:rotate(-45deg);flex:none;margin-left:1px}
 .fold-toggle[aria-expanded=true]::before {transform:rotate(45deg);border-color:var(--accent)}
 .fold-toggle[aria-expanded=true] {color:var(--accent)}
+
+.gearTabs {display:flex;gap:4px;margin:12px 0;background:var(--off-bg);border-radius:24px;padding:4px}
+.gearTabs button {flex:1;border:none;background:transparent;color:var(--text);font-weight:700;font-size:15px;min-height:40px;border-radius:22px}
+.gearTabs [aria-pressed=true] {background:var(--accent);color:white}
+.gearRead {display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0}
+.gearRead strong {font-size:24px;font-variant-numeric:tabular-nums}
+.gearRead b {margin-left:auto;color:var(--accent);font-size:14px}
+.gearFields {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+#gearPanel label {font-size:12px;color:var(--muted)}
+#engineCard .gearFields input {margin:4px 0;padding:5px 10px;font-size:16px}
+#demoLabel {display:block;margin-top:10px}
+@media(max-width:460px){.gearFields{grid-template-columns:repeat(2,minmax(0,1fr))}}

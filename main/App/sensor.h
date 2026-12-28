@@ -14,6 +14,7 @@ typedef enum {
 typedef struct {
     sensor_model_t model;   // 最近一次认出的型号; 断开后保留
     bool valid;             // 读数是最新的. 为 false 时下面两项不可用
+    long long fresh_us; // 自动挡只接受最近一次成功采样
     float temp_c;
     float rh_pct;
 } sensor_reading_t;

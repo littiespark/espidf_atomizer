@@ -270,7 +270,7 @@ async function poll() {
   } finally {
     polling = false;
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(poll, again ? 0 : (document.hidden ? POLL_HIDDEN_MS : POLL_MS));
+    pollTimer = setTimeout(poll, again ? 0 : (document.hidden ? POLL_HIDDEN_MS : (st?.engine?.run && !$("page-mist").hidden && !st.engine.waiting ? 300 : POLL_MS)));
   }
 }
 function refreshNow() {
@@ -1731,6 +1731,41 @@ function bindTheme() {
 
 // 四缸引擎。浏览器仅显示相位和发送油门，不负责 PWM 时序。
 const order = [0, 2, 3, 1];
+let gear = false, gearLoaded = false;
+const gearIds = ['rhLow','rhHigh','rpmLow','rpmHigh'];
+function gearValues(){
+  return Object.fromEntries(['low','high','min_rpm','max_rpm'].map((k,i)=>[k,Number($(gearIds[i]).value)]));
+}
+function showGear(m) {
+  if (m.run) gear=!!m.gear;
+  if (!gearLoaded || m.gear) {
+    gearIds.forEach((id,i)=>{ $(id).value=[m.low,m.high,m.min_rpm,m.max_rpm][i]; });
+    gearLoaded=true;
+  }
+  for (const id of gearIds) $(id).disabled=m.run;
+  $('autoGear').disabled=$('manualGear').disabled=m.run;
+  $('autoGear').setAttribute('aria-pressed',gear);
+  $('manualGear').setAttribute('aria-pressed',!gear);
+  $('gearPanel').hidden=!gear;
+  $('slowRev').hidden=$('holdRev').hidden=$('manualNote').hidden=gear;
+  $('demoLabel').hidden=!m.demo;
+  if (!gear) return;
+  const r=st.sensor;
+  if (r.valid && document.activeElement!==$('demoRH')) $('demoRH').value=r.rh_pct;
+  setText($('gearRH'),r.valid?r.rh_pct.toFixed(1)+'% RH':'无读数');
+  setText($('gearTemp'),r.valid?r.temp_c.toFixed(1)+' °C':'');
+  setText($('gearState'),!r.valid?'传感器异常':!m.run?'未启动':m.waiting?'达标待机':'自动加湿');
+  $('gas').value=m.run?m.throttle:0;
+}
+$('demoRH').oninput=()=>{ $('gearRH').textContent=$('demoRH').value+'% RH'; };
+$('demoRH').onchange=async()=>{
+  if (st.engine.demo) {
+    await fetch('/mock/rh?v='+$('demoRH').value);
+    refreshNow();
+  }
+};
+$('autoGear').onclick=()=>{gear=true;slowRev=false;marks();renderMotor();};
+$('manualGear').onclick=()=>{gear=false;renderMotor();};
 let motorDirty = false, motorEditing = false;
 let driving = false, slowRev = false, cruise = false, sending = false;
 let phase = 0, speed = 0, lastFrame = 0, frame = 0;
@@ -1765,16 +1800,34 @@ function drawMotor(now) {
   });
   if (speed && !reduced) frame = requestAnimationFrame(drawMotor);
 }
+// 同一个线性插值驱动表盘数字和弧长，页面刷新不重启动画。
+let gaugeRPM=0, gaugeGoal=-1, gaugeScale=0, gaugeFrame=0;
+function updateGauge(goal, scale) {
+  if (goal===gaugeGoal && scale===gaugeScale) return;
+  cancelAnimationFrame(gaugeFrame);
+  const instant=!goal || scale!==gaugeScale || matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const from=instant?goal:gaugeRPM;
+  const start=performance.now();
+  gaugeGoal=goal;
+  gaugeScale=scale;
+  function paint(now) {
+    const fraction=instant?1:Math.max(0,Math.min(1,(now-start)/300));
+    gaugeRPM=from+(goal-from)*fraction;
+    setText($('revValue'),String(Math.round(gaugeRPM)));
+    $('revArc').setAttribute('stroke-dasharray',Math.min(100,100*gaugeRPM/scale)+' 100');
+    $('revArc').setAttribute('stroke',gaugeRPM>=7000?'#fa655a':'#589fff');
+    if(fraction<1) gaugeFrame=requestAnimationFrame(paint);
+  }
+  paint(start);
+}
 function dashboard() {
   $('gasValue').textContent = $('gas').value+'%';
   $('holdRev').textContent=cruise?'解除定速':'定速巡航';
   $('pulseValue').textContent = $('pulse').value+' ms';
   $('holdRev').setAttribute('aria-pressed',cruise);
   $('slowRev').setAttribute('aria-pressed',slowRev);
-  $('revValue').textContent = speed;
-  $('revState').textContent = 'RPM · '+(!speed?'已熄火':speed>=8000?'限转':slowRev?'慢动作':cruise?'巡航':'运行中');
-  $('revArc').setAttribute('stroke-dasharray', Math.min(100,speed/(slowRev?3:80))+' 100');
-  $('revArc').setAttribute('stroke',speed>=7000?'#fa655a':'#589fff');
+  updateGauge(speed, slowRev ? 300 : 8000);
+  $('revState').textContent = 'RPM · '+(gear && st.engine.run ? (st.engine.waiting?'达标待机':'自动挡') : !speed?'已熄火':speed>=8000?'限转':slowRev?'慢动作':cruise?'巡航':'运行中');
   $('fireText').textContent = '1 → 3 → 4 → 2'+(speed?'　每 '+(30000/speed).toFixed(1)+' ms 点火'+(speed>150?' · 动画慢放':''):'　点火顺序');
   if (!frame && !$('motorPanel').hidden) frame=requestAnimationFrame(drawMotor);
 }
@@ -1788,9 +1841,11 @@ function renderMotor() {
     if (!$('motorPanel').hidden) setPanel(false);
     return;
   }
+  showGear(m);
   if (!m.run && (driving || cruise)) resetMotor();
   if (m.run && $('motorPanel').hidden) setPanel(true);
   // 已确认巡航时从设备恢复参数，不让后台标签页反复写回旧油门。
+  if (m.gear) driving=false;
   if (m.run && !sending && !motorDirty && !motorEditing && (!driving || cruise)) {
     driving = !!m.cruise;
     $('gas').value=m.throttle;
@@ -1812,6 +1867,17 @@ function renderMotor() {
   $('motorMode').disabled=m.run;
   $('motorHint').textContent=m.run && cruise ?
     (sending || motorDirty ? '正在同步巡航设置…' : '定速巡航中 · 关闭网页或断网后仍会喷雾，点立即熄火停止。') : m.run?'引擎接管四路，独立功率暂不参与调制。':!st.water.level_ok?'请先加水。':busy?'先停止各通道及自动运行。':slowRev?'慢动作 60～300 RPM':'怠速 800 RPM · 限转 8000 RPM';
+  if (gear) {
+    const v=gearValues();
+    const invalid=gearIds.some(id=>!$(id).value || !$(id).validity.valid) || v.low>=v.high || v.min_rpm>=v.max_rpm;
+    $('ignite').disabled ||= !m.run && (!st.sensor.valid || invalid);
+    $('ignite').textContent=m.run?'退出自动挡':'启动自动挡';
+    $('gas').disabled=true;
+    $('motorHint').textContent=invalid?'湿度范围 30～80%，转速 800～8000，两个上限均须高于下限。':
+      !st.sensor.valid || m.sensor_fault?'传感器读数异常，确认恢复后请手动启动。':
+      !st.water.level_ok?'请先加水。':!m.run && busy?'请先停止其他运行模式。':
+      '达到 '+v.high+'% 停喷，降至 '+v.low+'% 自动点火。断网继续运行，缺水或传感器故障退出。';
+  }
   dashboard();
 }
 function setPanel(open) {
@@ -1831,6 +1897,7 @@ function resetMotor() {
   dashboard();
 }
 function motorBody(action) {
+  if(gear && action===1) return {action,gear:true,slow:false,cruise:false,throttle:0,pulse:+$("pulse").value,...gearValues()};
   return {action,throttle:+$('gas').value,pulse:+$('pulse').value,slow:slowRev,cruise};
 }
 async function stopMotor() {
@@ -1838,7 +1905,7 @@ async function stopMotor() {
   await submit('/api/engine',{action:0},'已熄火');
 }
 async function feedMotor() {
-  if (!driving || sending || (cruise && !motorDirty)) return;
+  if (gear || !driving || sending || (cruise && !motorDirty)) return;
   if (!cruise && (document.hidden || $('page-mist').hidden || !online)) return stopMotor();
   sending=true;
   motorDirty=false;
@@ -1873,7 +1940,7 @@ $('ignite').onclick=async()=>{
   cruise=false;
   $('ignite').disabled=true;
   const ok=await submit('/api/engine',motorBody(1),'引擎已启动');
-  driving=!!ok && st.engine.run;
+  driving=!!ok && st.engine.run && !st.engine.gear;
   renderMotor();
 };
 $('holdRev').onclick=()=>{cruise=!cruise;if(!cruise)$('gas').value=0;changeMotor();};
@@ -1892,6 +1959,7 @@ $('gas').onpointerup=$('gas').onpointercancel=$('gas').onkeyup=$('gas').onblur=r
 setInterval(feedMotor,250);
 function leaveMotor(){
   motorEditing=false;
+  if (gear) return;
   if (cruise) {
     if (motorDirty) feedMotor();
     return;

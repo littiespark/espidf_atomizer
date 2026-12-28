@@ -1,4 +1,5 @@
 #include "sensor.h"
+#include "esp_timer.h"
 
 #include <stdint.h>
 
@@ -151,6 +152,7 @@ static void sensor_task(void *arg)
                     ESP_LOGW(TAG, "温湿度传感器断开");
                 }
             }
+            r.fresh_us = fails ? 0 : esp_timer_get_time();
             publish(&r);
         }
         vTaskDelay(pdMS_TO_TICKS(PERIOD_MS));

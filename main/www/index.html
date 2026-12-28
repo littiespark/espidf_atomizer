@@ -204,6 +204,20 @@
     <article class="card gap" id="engineCard" hidden>
       <div class="card-head"><h2>四缸引擎</h2><button type="button" class="btn btn-small" id="motorMode" aria-expanded="false">进入模式</button></div>
       <div id="motorPanel" hidden>
+        <div class="gearTabs">
+          <button type="button" id="manualGear" aria-pressed="true">手动挡</button>
+          <button type="button" id="autoGear" aria-pressed="false">自动挡</button>
+        </div>
+        <div id="gearPanel" hidden>
+          <div class="gearRead"><strong id="gearRH">—</strong><span id="gearTemp"></span><b id="gearState"></b></div>
+          <div class="gearFields">
+            <label>湿度下限 %<input class="input" type="number" id="rhLow" min="30" max="79" value="50"></label>
+            <label>湿度上限 %<input class="input" type="number" id="rhHigh" min="31" max="80" value="60"></label>
+            <label>最低 RPM<input class="input" type="number" id="rpmLow" min="800" max="7999" value="800"></label>
+            <label>最高 RPM<input class="input" type="number" id="rpmHigh" min="801" max="8000" value="8000"></label>
+          </div>
+          <label id="demoLabel" hidden>模拟湿度 · 仅本机演示<input type="range" id="demoRH" min="25" max="85" step="1" value="45"></label>
+        </div>
         <div class="motorDash">
           <svg viewBox="0 0 320 155" role="img" aria-label="模拟转速表">
             <path d="M30 143 A130 130 0 0 1 290 143" stroke="#35435b" stroke-width="10" fill="none"/>
@@ -222,7 +236,7 @@
         <div class="card-head"><label for="pulse">单次喷雾</label><b id="pulseValue">8 ms</b></div>
         <input id="pulse" type="range" min="1" max="12" value="8">
         <p class="note" id="motorHint"></p>
-        <p class="note">松开油门回怠速。先开巡航，再拖动油门，松手保持。巡航确认后，退出页面或断网仍会喷雾。普通模式离页停机，失联 3 秒停机。四路共用脉宽，保留各路频率、占空比和定时，任一路到时全停。</p>
+        <p class="note" id="manualNote">松开油门回怠速。先开巡航，再拖动油门，松手保持。巡航确认后，退出页面或断网仍会喷雾。普通模式离页停机，失联 3 秒停机。四路共用脉宽，保留各路频率、占空比和定时，任一路到时全停。</p>
       </div>
     </article>
     <div id="mistChannels"></div>
